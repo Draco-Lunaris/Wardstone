@@ -1,5 +1,6 @@
 //! ws-core: shared types, database bootstrap, models, and repositories.
 
+pub mod algorithms;
 pub mod crypto;
 pub mod db;
 pub mod dbcred;
