@@ -310,6 +310,12 @@ static SIGNATURES: [SignatureEntry; 10] = [
     },
 ];
 
+/// Every signature row in the registry (CSR-visible and signing alike), so a
+/// guard can walk the table instead of naming rows.
+pub fn signatures() -> &'static [SignatureEntry] {
+    &SIGNATURES
+}
+
 /// Looks a signature algorithm up by dotted OID.
 pub fn signature_by_oid(oid: &str) -> Option<&'static SignatureEntry> {
     SIGNATURES.iter().find(|s| s.oid == oid)

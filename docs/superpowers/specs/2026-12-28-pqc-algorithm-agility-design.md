@@ -1,6 +1,8 @@
 # PQC and algorithm agility — design
 
 Status: APPROVED (brainstormed 2026-12-28; builder-check questions answered; owner approved 2026-12-29). Calls made by the author rather than the project owner are marked [call: mine].
+
+Recorded deviation (plan Task 9): only the lane directory and lane new-order are lane-specific URLs; every later ACME URL (order, finalize, certificate) is already order-bound through the order's profile, so it needs no lane segment.
 builder check answered). Calls made by the author rather than the project
 owner are marked `[call: mine]`. Spec 1 of 2; the second
 spec (abuse resistance) is brainstormed separately.

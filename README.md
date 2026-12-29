@@ -14,7 +14,8 @@ with every private key stored encrypted-at-rest outside the database.
   schema level, not by convention.
 - **Issuance on profiles** — built-in `web-server` (RSA-2048 and ECDSA
   P-256 variants) and custom profiles; each carries its allowed SAN
-  patterns, key types, and validity. Issue from the UI, from the REST
+  patterns, key types (RSA-2048/3072/4096, ECDSA P-256/P-384, Ed25519),
+  and validity. Issue from the UI, from the REST
   API, or from any RFC 8555 client.
 - **Revocation** — RFC 5280 reasons, CRL generation on a schedule,
   OCSP response records.
@@ -108,6 +109,32 @@ unlock page — that is the design, not an outage.
 - From certbot (or any RFC 8555 client): point `--server` at
   `https://<host>/acme/<tenant>/directory`. The client machine must trust
   Wardstone's root CA. See [ACME for machines](#acme-for-machines).
+
+## Algorithms and lanes
+
+Wardstone serves old and new devices at the same time. There is no global
+"strictness" setting: each **profile** is bound to an issuing CA (a *lane*),
+and every supported algorithm can be in use at once — an RSA-2048 lane for
+2010-era firmware beside an ECDSA P-384 or Ed25519 lane for current clients.
+
+- **Status chips.** Every key algorithm in the UI carries its standing from
+  the server's registry, e.g. `rsa2048 · deprecated after 2030` (NIST IR 8547
+  deprecates RSA, ECDSA and EdDSA after 2030 and disallows them after 2035).
+  A CA whose deprecated key is certified past 2035 shows an advisory.
+- **Refused, not restricted.** Only broken things are refused: SHA-1 and MD5
+  signatures, RSA below 2048 bits, and curves outside the registry. (An
+  RSA-SHA1 signature on an incoming CSR is accepted with a warning; the
+  issued certificate is signed with a sound algorithm.)
+- **Per-profile ACME directories.** Each active profile has its own
+  directory, `https://<host>/acme/<tenant>/<profile>/directory`; the ACME
+  page lists them. The plain `/acme/<tenant>/directory` still serves the
+  tenant default.
+- **Hybrid TLS front door.** The front door negotiates X25519MLKEM768
+  (post-quantum hybrid) key exchange with clients that offer it, and falls
+  back to X25519 and the NIST curves for those that do not.
+- **Not yet:** no post-quantum *certificate* issuance exists. Hybrid TLS
+  protects traffic against harvest-now-decrypt-later; certificates remain
+  classical until the later ML-DSA phases land.
 
 ## ACME for machines
 
