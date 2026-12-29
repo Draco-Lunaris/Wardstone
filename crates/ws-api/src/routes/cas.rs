@@ -113,6 +113,10 @@ async fn create_ca(
     if subject.is_empty() {
         return Err(ApiError::bad_request("a CA subject is required"));
     }
+    ApiError::from_verdict(ws_core::policy::evaluate(
+        ws_core::policy::Algorithm::Key(&body.key_type),
+        ws_core::policy::Purpose::CaKey,
+    ))?;
     let key_type = body
         .key_type
         .parse::<KeyAlg>()

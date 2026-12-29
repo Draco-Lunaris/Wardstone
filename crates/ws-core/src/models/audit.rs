@@ -46,7 +46,7 @@ pub struct AuditEntry {
     /// name).
     pub actor_id: String,
     /// What happened (e.g. `ca_created`, `cert_issued`, `cert_revoked`,
-    /// `crl_built`, `key_generated`).
+    /// `crl_built`, `key_generated`, `cert_refused`).
     pub action: String,
     /// Kind of thing acted upon (e.g. `ca`, `certificate`, `crl`).
     pub target_type: String,

@@ -122,6 +122,12 @@ pub struct ProfileResponse {
 /// usage/EKU spelling, an unparsable SAN pattern (including the fail-
 /// closed `*.`), a non-positive lifetime, or empty lists are 400s.
 fn validate_policy(body: &ProfileBody) -> Result<(), ApiError> {
+    // The pinned leaf key type must be a registered algorithm usable for
+    // profile keys (the policy engine's verdict, with its stable code).
+    ApiError::from_verdict(ws_core::policy::evaluate(
+        ws_core::policy::Algorithm::Key(&body.key_type),
+        ws_core::policy::Purpose::ProfileKey,
+    ))?;
     if body.key_usages.is_empty() {
         return Err(ApiError::bad_request(
             "a profile must pin at least one key usage (an absent keyUsage extension is \

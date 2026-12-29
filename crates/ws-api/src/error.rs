@@ -123,6 +123,18 @@ impl ApiError {
         }
     }
 
+    /// A policy-engine verdict as a result: a refusal is 400 carrying the
+    /// engine's stable code and reason; anything else is `Ok`.
+    pub fn from_verdict(verdict: ws_core::policy::Verdict) -> Result<(), ApiError> {
+        match verdict {
+            ws_core::policy::Verdict::Refused(refusal) => Err(ApiError::BadRequest {
+                code: refusal.code,
+                message: refusal.reason,
+            }),
+            _ => Ok(()),
+        }
+    }
+
     /// The machine code this error renders in its JSON body.
     fn code(&self) -> &'static str {
         match self {
@@ -257,6 +269,13 @@ impl From<CaError> for ApiError {
         match err {
             CaError::X509(message) => ApiError::bad_request(message),
             CaError::UnsupportedKeyType(message) => ApiError::bad_request(message),
+            // The policy engine's refusal: 400 carrying the engine's own
+            // stable code (`rsa_below_floor`, `broken_signature_algorithm`,
+            // ...) so a client can branch on it.
+            CaError::PolicyRefused { code, reason } => ApiError::BadRequest {
+                code,
+                message: reason,
+            },
             other => ApiError::Internal(format!("certificate authority error: {other}")),
         }
     }

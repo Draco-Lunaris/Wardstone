@@ -143,6 +143,7 @@ pub struct CreatedCa {
 /// store fails with [`CaError::Sealed`] rather than silently generating
 /// a master.
 pub fn create_root(spec: &CaSpec, keystore: &mut KeyStore) -> Result<CreatedCa, CaError> {
+    gate_ca_key(spec)?;
     let key_pair = ZeroizingKey(generate_key_pair(spec.key_type)?);
     // A root is self-signed: there is no issuer to clamp against.
     let mut params = base_params(spec, None)?;
@@ -157,6 +158,19 @@ pub fn create_root(spec: &CaSpec, keystore: &mut KeyStore) -> Result<CreatedCa, 
 
     let cert = params.self_signed(&key_pair)?;
     persist(&key_pair, cert, keystore)
+}
+
+/// The policy engine's verdict on the spec's CA key type, before any key
+/// is generated (defense in depth: the API route checks the same verdict).
+fn gate_ca_key(spec: &CaSpec) -> Result<(), CaError> {
+    use ws_core::policy::{evaluate, Algorithm, Purpose, Verdict};
+    match evaluate(Algorithm::Key(spec.key_type.as_str()), Purpose::CaKey) {
+        Verdict::Refused(refusal) => Err(CaError::PolicyRefused {
+            code: refusal.code,
+            reason: refusal.reason,
+        }),
+        Verdict::Allowed | Verdict::AllowedWithStatus(_) => Ok(()),
+    }
 }
 
 /// Create a sub-CA signed by the parent CA (`parent_cert_pem` +
@@ -178,6 +192,7 @@ pub fn create_sub_ca(
     spec: &CaSpec,
     keystore: &mut KeyStore,
 ) -> Result<CreatedCa, CaError> {
+    gate_ca_key(spec)?;
     // One per-use unwrap: the parent's key exists in the arena for
     // exactly the mint of this child, and the reservation is wiped the
     // moment the mint ends — success and failure alike. `build_sub_ca`

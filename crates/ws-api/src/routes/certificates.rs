@@ -131,6 +131,10 @@ pub struct IssuedCertificateResponse {
     /// CSR path: the client generated that key and keeps it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub private_key_pem: Option<String>,
+    /// Non-fatal findings about the request (e.g. `weak_csr_signature`);
+    /// absent when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// `POST /api/v1/certificates` — the dual-path issuance handler. The
@@ -253,11 +257,25 @@ async fn issue_attempt(
     // RAM custody on a sealed instance.
     let keystore = state.keystore()?;
     let mut tx = state.pool.begin().await?;
-    let Some(response) = issue_in_tx(
+    let issued = issue_in_tx(
         state, &mut tx, keystore, &profile, &ca, &revision, body, actor, cert_id, audit_id,
     )
-    .await?
-    else {
+    .await;
+    let issued = match issued {
+        Ok(issued) => issued,
+        Err(err) => {
+            // A policy refusal is audited — on its own transaction, because
+            // the issuance transaction rolls back with the error.
+            if let ApiError::BadRequest { code, message } = &err {
+                if POLICY_REFUSAL_CODES.contains(code) {
+                    drop(tx);
+                    record_refusal(state, actor, body, cert_id, code, message).await;
+                }
+            }
+            return Err(err);
+        }
+    };
+    let Some(response) = issued else {
         // The revision moved: the transaction rolls back (dropped below),
         // releasing nothing — the serial was never allocated.
         return Ok(None);
@@ -265,6 +283,57 @@ async fn issue_attempt(
     tx.commit().await?;
 
     Ok(Some(response))
+}
+
+/// The refusal codes the algorithm policy engine can produce; an issuance
+/// that fails with one of these writes a `cert_refused` audit row.
+const POLICY_REFUSAL_CODES: [&str; 5] = [
+    "unregistered_algorithm",
+    "not_a_leaf_key",
+    "not_a_ca_key",
+    "broken_signature_algorithm",
+    "rsa_below_floor",
+];
+
+/// Best-effort `cert_refused` audit row on its own transaction (the
+/// refused issuance's transaction has rolled back). A failure to write is
+/// logged, never allowed to mask the refusal the caller is about to see.
+async fn record_refusal(
+    state: &AppState,
+    actor: &Actor,
+    body: &IssueCertificateBody,
+    cert_id: Uuid,
+    code: &str,
+    reason: &str,
+) {
+    let details = serde_json::json!({
+        "profile_id": body.profile_id.to_string(),
+        "code": code,
+        "reason": reason,
+    });
+    let result = async {
+        let mut tx = state.pool.begin().await?;
+        AuditRepo::new()
+            .record(
+                &mut *tx,
+                &audit_entry_with_id(
+                    Uuid::new_v4(),
+                    actor,
+                    "cert_refused",
+                    "certificate",
+                    &cert_id.to_string(),
+                    details,
+                ),
+            )
+            .await
+            .map_err(ApiError::from)?;
+        tx.commit().await?;
+        Ok::<(), ApiError>(())
+    }
+    .await;
+    if result.is_err() {
+        tracing::warn!("could not record the cert_refused audit row");
+    }
 }
 
 /// The issuance core shared by BOTH paths — the direct `POST
@@ -417,6 +486,12 @@ async fn issue_in_tx(
     )
     .await?;
 
+    let warnings: Vec<String> = signed
+        .issued
+        .warnings
+        .iter()
+        .map(|w| w.as_str().to_owned())
+        .collect();
     let cert = certificate_model(
         cert_id,
         ca,
@@ -448,7 +523,7 @@ async fn issue_in_tx(
     } else {
         "cert_issued"
     };
-    let details = if generating {
+    let mut details = if generating {
         serde_json::json!({
             "profile_id": body.profile_id.to_string(),
             "key_type": revision.key_type,
@@ -468,6 +543,9 @@ async fn issue_in_tx(
         }
         details
     };
+    if !warnings.is_empty() {
+        details["warnings"] = serde_json::json!(warnings);
+    }
     AuditRepo::new()
         .record(
             &mut *exec,
@@ -492,6 +570,7 @@ async fn issue_in_tx(
         not_before: signed.issued.not_before,
         not_after: signed.issued.not_after,
         private_key_pem: signed.private_key_pem,
+        warnings,
     }))
 }
 

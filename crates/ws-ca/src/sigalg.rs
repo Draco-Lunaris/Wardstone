@@ -37,20 +37,27 @@ pub fn sig_alg_for(algorithm: &SignatureAlgorithm) -> Result<SigAlg, CaError> {
     }
 }
 
+/// Judges signature `oid` for `purpose` against the policy engine: a
+/// refusal is the typed [`CaError::PolicyRefused`], so a broken algorithm can
+/// never reach a signing path.
+pub fn check_signature_oid(oid: &str, purpose: Purpose) -> Result<(), CaError> {
+    match evaluate(Algorithm::Signature(oid), purpose) {
+        Verdict::Refused(refusal) => Err(CaError::PolicyRefused {
+            code: refusal.code,
+            reason: refusal.reason,
+        }),
+        Verdict::Allowed | Verdict::AllowedWithStatus(_) => Ok(()),
+    }
+}
+
 /// The DER `AlgorithmIdentifier` for `algorithm`, after the policy engine
-/// has judged it for `purpose`. A refusal is reported as
-/// `UnsupportedKeyType` until the typed policy error lands (PQC Task 8).
+/// has judged it for `purpose` (a refusal is [`CaError::PolicyRefused`]).
 pub fn algorithm_identifier(
     algorithm: &SignatureAlgorithm,
     purpose: Purpose,
 ) -> Result<Vec<u8>, CaError> {
     let sig = sig_alg_for(algorithm)?;
-    if let Verdict::Refused(refusal) = evaluate(Algorithm::Signature(sig.oid()), purpose) {
-        return Err(CaError::UnsupportedKeyType(format!(
-            "{}: {}",
-            refusal.code, refusal.reason
-        )));
-    }
+    check_signature_oid(sig.oid(), purpose)?;
 
     let der_err = |err: der::Error| CaError::X509(format!("DER encoding failed: {err}"));
     let oid = ObjectIdentifier::new(sig.oid())

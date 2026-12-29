@@ -5403,3 +5403,242 @@ async fn me_names_the_sealed_volume_for_the_spa() {
 
     fx.cleanup().await;
 }
+
+/// An RSA-2048 CSR (CN and SAN `sha1.wardstone.test`) whose self-signature
+/// is sha1WithRSAEncryption (`openssl req -new -sha1`; verify OK).
+const SHA1_RSA2048_CSR_PEM: &str = "\
+-----BEGIN CERTIFICATE REQUEST-----\n\
+MIIClDCCAXwCAQAwHjEcMBoGA1UEAwwTc2hhMS53YXJkc3RvbmUudGVzdDCCASIw\n\
+DQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAORoJviRKtcQQjFuTaVKlUo7PKpS\n\
+q2+/xfSWGsqMU+R9VTOZWF30sCUuVjXv/wXe20TBbzDBgA5sGE3g9L11irMvOz7k\n\
+zg2daavUzJDt5GMZL/NNyxO9U4K+VUGWob1+vDnkPRP8/XUJ5GSQ+UAod1ccJetD\n\
+Kq4wmRCVQkAUyWkuUzIqr6l5dTRztpekW/14tvLSwuRsvhQ3Qduj6+NKLOa6eQuZ\n\
+YRlqASFgH5UbSg3R4EcnvMQBofB7LLVAnBNMJHxAqKZSFFyZJJ/3xCgbi7n/BFia\n\
+B9lOrK0gTodxUBrAc4Ch6kOWgzKWZmvqWMnjLvrE+y18GH28puIXfluU5xUCAwEA\n\
+AaAxMC8GCSqGSIb3DQEJDjEiMCAwHgYDVR0RBBcwFYITc2hhMS53YXJkc3RvbmUu\n\
+dGVzdDANBgkqhkiG9w0BAQUFAAOCAQEArlg8/G/J6Eukmwrpt9FmDgiP4zcJF2Bw\n\
+TIbOYjUfl1aw93molpRCCcppwR5Q888uXNs1r04QGI9NLBQSe4f9KFQ78AnJLgv1\n\
+J6qhdfSxJdRtQVYNk5C4+68/8+aTnvnWHbZX+TtQKCIX44l+xVcm84preppCPZ48\n\
+r7qKawbq+CZ2SHLRmTjLK4rM7pPt+c3abWEawRMXFhXaFjF3F3uDCF2nz+N5BeER\n\
+MQiAb86we9wxNTlo1iJJRrVpUST7W7i0BuMc9Mir3XWMDm7wumT8Pb5z6Qi+MLha\n\
+5BHd1RcNcBq+5mZ8rBkTTc3kjNPMqQ8PTRp7V/V5BczvIu40eD+sxg==\n\
+-----END CERTIFICATE REQUEST-----\n\
+";
+
+/// The owner's carve-out end to end: a SHA-1 CSR over a good RSA key is
+/// issued, the response carries the warning, and so does the audit row.
+#[tokio::test]
+#[ignore = "requires a live Postgres; run with --include-ignored and DATABASE_URL set"]
+async fn weak_csr_signature_appears_in_the_response_and_the_audit_details() {
+    let _db = lock_db().await;
+    let mut fx = fixture().await;
+    let (_ecdsa_profile, ca_id) = setup_profile_and_ca(&fx).await;
+    let token = admin_token(&fx);
+    let res = post_json(
+        &fx,
+        "/api/v1/profiles",
+        Some(&token),
+        json!({
+            "name": "rsa-lane",
+            "description": "rsa lane",
+            "issuing_ca_id": ca_id,
+            "key_type": "rsa2048",
+            "key_usages": ["digital_signature"],
+            "eku": ["server_auth"],
+            "lifetime_days": 30,
+            "san_patterns": ["wardstone.test", "*.wardstone.test"]
+        }),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::CREATED, "create rsa profile");
+    let profile: Value = serde_json::from_slice(
+        &axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let profile_id: Uuid = profile["id"].as_str().unwrap().parse().unwrap();
+
+    let res = post_json(
+        &fx,
+        "/api/v1/certificates",
+        Some(&token),
+        json!({
+            "profile_id": profile_id,
+            "subject_cn": "sha1.wardstone.test",
+            "sans": ["sha1.wardstone.test"],
+            "csr_pem": SHA1_RSA2048_CSR_PEM
+        }),
+    )
+    .await;
+    let status = res.status();
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(res.into_body(), 4 << 20)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(status, StatusCode::OK, "issue body: {body}");
+    assert_eq!(body["warnings"], json!(["weak_csr_signature"]));
+
+    let rows = audit_rows(&fx).await;
+    let issued = rows
+        .iter()
+        .find(|(a, ..)| a == "cert_issued")
+        .expect("a cert_issued row");
+    assert_eq!(issued.3["warnings"], json!(["weak_csr_signature"]));
+    fx.cleanup().await;
+}
+
+/// A clean issuance carries no `warnings` key at all.
+#[tokio::test]
+#[ignore = "requires a live Postgres; run with --include-ignored and DATABASE_URL set"]
+async fn a_clean_issuance_has_no_warnings_field() {
+    let _db = lock_db().await;
+    let mut fx = fixture().await;
+    let (profile_id, _ca_id) = setup_profile_and_ca(&fx).await;
+    let (status, body) = issue_csr(
+        &fx,
+        profile_id,
+        "host.wardstone.test",
+        &["host.wardstone.test"],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.get("warnings").is_none(), "{body}");
+    fx.cleanup().await;
+}
+
+/// A policy refusal is a 400 carrying the refusal's own code, and is audited.
+/// The RSA-2048 CSR sent to a P-256 profile is refused by the exact pin, so
+/// the refusal here is the engine's `PolicyRefused` only for policy cases;
+/// the pin case is asserted as a plain 400.
+#[tokio::test]
+#[ignore = "requires a live Postgres; run with --include-ignored and DATABASE_URL set"]
+async fn a_key_type_mismatch_is_a_400() {
+    let _db = lock_db().await;
+    let mut fx = fixture().await;
+    let (profile_id, _ca_id) = setup_profile_and_ca(&fx).await;
+    let token = admin_token(&fx);
+    let res = post_json(
+        &fx,
+        "/api/v1/certificates",
+        Some(&token),
+        json!({
+            "profile_id": profile_id,
+            "subject_cn": "sha1.wardstone.test",
+            "sans": ["sha1.wardstone.test"],
+            "csr_pem": SHA1_RSA2048_CSR_PEM
+        }),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    fx.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a live Postgres; run with --include-ignored and DATABASE_URL set"]
+async fn unregistered_key_type_is_refused_on_profile_create_and_ca_create() {
+    let _db = lock_db().await;
+    let mut fx = fixture().await;
+    let (_profile_id, ca_id) = setup_profile_and_ca(&fx).await;
+    let token = admin_token(&fx);
+    let res = post_json(
+        &fx,
+        "/api/v1/profiles",
+        Some(&token),
+        json!({
+            "name": "odd", "description": "d", "issuing_ca_id": ca_id,
+            "key_type": "ecdsa-p521", "key_usages": ["digital_signature"],
+            "eku": ["server_auth"], "lifetime_days": 30,
+            "san_patterns": ["wardstone.test"]
+        }),
+    )
+    .await;
+    assert!(res.status().is_client_error(), "profile: {}", res.status());
+    let res = post_json(
+        &fx,
+        "/api/v1/cas",
+        Some(&token),
+        json!({"name": "odd", "subject": "odd", "key_type": "ecdsa-p521", "is_root": true}),
+    )
+    .await;
+    assert!(res.status().is_client_error(), "ca: {}", res.status());
+    fx.cleanup().await;
+}
+
+/// An RSA-1024 CSR (below the policy floor), self-signature valid.
+const RSA1024_CSR_PEM: &str = "\
+-----BEGIN CERTIFICATE REQUEST-----
+MIIBYTCBywIBADAiMSAwHgYDVQQDDBdsZWdhY3ktd2Vhay1yc2EuZXhhbXBsZTCB
+nzANBgkqhkiG9w0BAQEFAAOBjQAwgYkCgYEAmpgiEcQYabxc3vphsar2HDQC0bK6
+bD93t+pT6OrZvKM+lxkzwL5+ZBhJrGOPsTE9yrnmMvnuBpMhaoChsE3GhI6ihxSa
+V+RHSk/Vw8vxqj7AL8hKtMgjpRJb5tjavwYWFTt83FFOr8uM1GGIIF10eE0DWM/m
+j7Gv8LIiBfbCRmUCAwEAAaAAMA0GCSqGSIb3DQEBCwUAA4GBACZYK69ndOL/orxe
+GHhNR/9GHyI9gtKUJcs13iSkFYYeOS0i9wLxvMvWtC01YHgAdFc3EiIf+Rxs1k/9
+mx9YQuA9tqbUtEM4mQbK6HVMOMzoktU8rdoV6xjCBWGluqxXXF9cQmsN3yYtU0f/
+qLFrqM4DUvqfouxAvRl7+LRtgr5P
+-----END CERTIFICATE REQUEST-----
+";
+
+/// The policy refusal reaches the client as a 400 with the engine's own
+/// code, and a `cert_refused` audit row records it (the issuance
+/// transaction itself rolled back).
+#[tokio::test]
+#[ignore = "requires a live Postgres; run with --include-ignored and DATABASE_URL set"]
+async fn a_policy_refused_csr_is_a_400_with_the_code_and_a_refusal_audit_row() {
+    let _db = lock_db().await;
+    let mut fx = fixture().await;
+    let (_ecdsa_profile, ca_id) = setup_profile_and_ca(&fx).await;
+    let token = admin_token(&fx);
+    let res = post_json(
+        &fx,
+        "/api/v1/profiles",
+        Some(&token),
+        json!({
+            "name": "rsa-lane", "description": "d", "issuing_ca_id": ca_id,
+            "key_type": "rsa2048", "key_usages": ["digital_signature"],
+            "eku": ["server_auth"], "lifetime_days": 30,
+            "san_patterns": ["wardstone.test", "*.wardstone.test"]
+        }),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let profile: Value = serde_json::from_slice(
+        &axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let profile_id: Uuid = profile["id"].as_str().unwrap().parse().unwrap();
+
+    let res = post_json(
+        &fx,
+        "/api/v1/certificates",
+        Some(&token),
+        json!({
+            "profile_id": profile_id,
+            "subject_cn": "small.wardstone.test",
+            "sans": ["small.wardstone.test"],
+            "csr_pem": RSA1024_CSR_PEM
+        }),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["error"]["code"], "rsa_below_floor", "{body}");
+
+    let rows = audit_rows(&fx).await;
+    let refused = rows
+        .iter()
+        .find(|(a, ..)| a == "cert_refused")
+        .expect("a cert_refused audit row");
+    assert_eq!(refused.3["code"], "rsa_below_floor");
+    assert!(!rows.iter().any(|(a, ..)| a == "cert_issued"));
+    fx.cleanup().await;
+}

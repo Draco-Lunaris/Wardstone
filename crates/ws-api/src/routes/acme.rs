@@ -394,6 +394,7 @@ async fn new_account(
     let body: NewAccountPayload = serde_json::from_value(jws.payload).map_err(|_| {
         AcmeProblem::malformed("the new-account payload is not a valid request object")
     })?;
+    account_key_policy(&jws.key)?;
     let thumbprint = ws_acme::thumbprint(&jws.key).map_err(AcmeProblem::from)?;
     let account_url_str = format!("{base}/acme/{}/acct/{thumbprint}", tenant.name);
 
@@ -3826,4 +3827,83 @@ async fn rest_list_orders(
         ));
     };
     Ok(Json(orders.iter().map(AcmeOrderResponse::from).collect()))
+}
+
+/// The algorithm policy for a NEW account key (`ws-acme` stays free of
+/// `ws-core`, so the registry check is made here at the route boundary):
+/// the JWK's family and size are judged for [`Purpose::AcmeJws`]; a refusal
+/// is RFC 8555 §6.7's `badPublicKey`. The `alg` pin itself stays in
+/// `ws_acme` (RS256/ES256/ES384/EdDSA).
+fn account_key_policy(jwk: &Value) -> Result<(), AcmeProblem> {
+    use ws_core::policy::{evaluate, rsa_bits_verdict, Algorithm, Purpose, Verdict};
+    let member = |name: &str| jwk.get(name).and_then(Value::as_str).unwrap_or("");
+    let verdict = match member("kty") {
+        "RSA" => {
+            let n = URL_SAFE_NO_PAD.decode(member("n")).map_err(|_| {
+                AcmeProblem::malformed("the account key's modulus is not base64url")
+            })?;
+            let significant: Vec<u8> = n.iter().copied().skip_while(|b| *b == 0).collect();
+            let bits = match significant.first() {
+                Some(first) => significant.len() * 8 - first.leading_zeros() as usize,
+                None => 0,
+            };
+            rsa_bits_verdict(bits)
+        }
+        "EC" => match member("crv") {
+            "P-256" => evaluate(Algorithm::Key("ecdsa-p256"), Purpose::AcmeJws),
+            "P-384" => evaluate(Algorithm::Key("ecdsa-p384"), Purpose::AcmeJws),
+            other => evaluate(Algorithm::Key(other), Purpose::AcmeJws),
+        },
+        "OKP" => match member("crv") {
+            "Ed25519" => evaluate(Algorithm::Key("ed25519"), Purpose::AcmeJws),
+            other => evaluate(Algorithm::Key(other), Purpose::AcmeJws),
+        },
+        other => evaluate(Algorithm::Key(other), Purpose::AcmeJws),
+    };
+    match verdict {
+        Verdict::Refused(refusal) => Err(AcmeProblem {
+            status: StatusCode::BAD_REQUEST,
+            type_urn: "urn:ietf:params:acme:error:badPublicKey",
+            detail: format!("{}: {}", refusal.code, refusal.reason),
+            tos_link: None,
+            location: None,
+        }),
+        Verdict::Allowed | Verdict::AllowedWithStatus(_) => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod account_key_policy_tests {
+    use super::*;
+
+    fn rsa_jwk(bits: usize) -> Value {
+        let mut n = vec![0xffu8; bits / 8];
+        n[0] = 0x80;
+        json!({"kty": "RSA", "e": "AQAB", "n": URL_SAFE_NO_PAD.encode(n)})
+    }
+
+    #[test]
+    fn an_rsa_1024_account_jwk_is_refused() {
+        let problem = account_key_policy(&rsa_jwk(1024)).unwrap_err();
+        assert_eq!(problem.type_urn, "urn:ietf:params:acme:error:badPublicKey");
+        assert!(
+            problem.detail.contains("rsa_below_floor"),
+            "{}",
+            problem.detail
+        );
+    }
+
+    #[test]
+    fn good_account_keys_pass() {
+        assert!(account_key_policy(&rsa_jwk(2048)).is_ok());
+        assert!(account_key_policy(&rsa_jwk(4096)).is_ok());
+        assert!(account_key_policy(&json!({"kty":"EC","crv":"P-256"})).is_ok());
+        assert!(account_key_policy(&json!({"kty":"EC","crv":"P-384"})).is_ok());
+        assert!(account_key_policy(&json!({"kty":"OKP","crv":"Ed25519"})).is_ok());
+    }
+
+    #[test]
+    fn an_unregistered_curve_is_refused() {
+        assert!(account_key_policy(&json!({"kty":"EC","crv":"P-521"})).is_err());
+    }
 }
