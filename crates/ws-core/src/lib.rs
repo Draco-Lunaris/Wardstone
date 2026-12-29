@@ -6,5 +6,6 @@ pub mod db;
 pub mod dbcred;
 pub mod error;
 pub mod models;
+pub mod policy;
 pub mod profile_match;
 pub mod repo;
