@@ -35,7 +35,7 @@ Crate graph (acyclic): `ws-core` (SQLx Postgres persistence: models, tenant-scop
 
 - Where an enum is stored in a TEXT column, `as_str()` must equal its serde name, and serialized DTOs use `#[serde(rename_all = "snake_case")]`.
 - Workspace dependency pins live in the root `Cargo.toml` with an inline rationale comment at the pin site (each consuming task added only the pins it uses).
-- `ws-web` selects the rustls `ring` provider explicitly — `aws-lc-rs` must never enter the graph (its build needs an absent C toolchain); verified via `cargo tree -e features -p ws-web`.
+- Crypto backends (reversed 2026-12 for PQC agility): `aws-lc-rs` IS in the graph — it is rcgen's signing backend and the rustls TLS provider that carries hybrid X25519MLKEM768 (its build uses gcc; the Docker build stage has `build-essential`). `ring` stays for sqlx, webpki and the custom TLS signers. With two providers linked, `ServerConfig::builder()` cannot pick one and panics, so every rustls config is built with an explicit provider (`builder_with_provider`), and the provider is chosen in ONE function (the ws-web provider seam, PQC Task 10) so a pure-Rust PQ provider can replace it. Verify with `cargo tree -e features -p ws-web`.
 
 ## Project Intent
 
