@@ -30,6 +30,7 @@ import {
   buildProfilePayload,
   createProfile,
   deleteProfile,
+  setProfileActive,
   updateProfile,
 } from "../../lib/admin";
 
@@ -159,6 +160,18 @@ export default function AdminProfiles() {
     setEditingId(null);
     setDraft(null);
     setFormError(null);
+  };
+
+  // Retire or re-enable a profile's lane, then re-read the list (the
+  // server owns the flag; the table never guesses it).
+  const onToggleLane = async (profile: Profile) => {
+    clearMessages();
+    try {
+      await setProfileActive(profile.id, profile.active === false);
+      reloadList();
+    } catch (caught) {
+      setApiError(toApiError(caught, `the lane of ${profile.name} could not be changed`));
+    }
   };
 
   const startCreate = () => {
@@ -306,6 +319,7 @@ export default function AdminProfiles() {
             <tr>
               <th>Name</th>
               <th>Description</th>
+              <th>Lane</th>
               <th>Created</th>
               {canManage && <th aria-label="Actions" />}
             </tr>
@@ -315,9 +329,15 @@ export default function AdminProfiles() {
               <tr key={profile.id} className="cert-row">
                 <td>{profile.name}</td>
                 <td>{profile.description ?? <span className="muted">—</span>}</td>
+                <td>{profile.active === false ? "inactive" : "active"}</td>
                 <td>{formatDate(profile.created_at)}</td>
                 {canManage && (
                   <td>
+                    <button type="button" className="secondary" onClick={() => onToggleLane(profile)}>
+                      {profile.active === false
+                        ? `Activate ${profile.name}`
+                        : `Deactivate ${profile.name}`}
+                    </button>{" "}
                     <button type="button" className="secondary" onClick={() => startEdit(profile)}>
                       Edit
                     </button>{" "}

@@ -196,4 +196,31 @@ describe("AdminProfiles", () => {
 
     expect(screen.getByText(/does not hold the read_profiles capability/)).toBeTruthy();
   });
+
+  it("retires an active lane and re-enables an inactive one through PUT /active", async () => {
+    const { bodies } = stubRoutes([
+      ["GET /api/v1/cas", jsonResponse(200, CAS)],
+      ["GET /api/v1/profiles", jsonResponse(200, [{ ...WEB_SERVER, active: true }])],
+      ["GET /api/v1/profiles", jsonResponse(200, [{ ...WEB_SERVER, active: false }])],
+      ["GET /api/v1/profiles", jsonResponse(200, [{ ...WEB_SERVER, active: true }])],
+      ["PUT /api/v1/profiles/" + WEB_SERVER.id + "/active", new Response(null, { status: 204 })],
+    ]);
+
+    render(<AdminProfiles />);
+    fireEvent.click(await screen.findByRole("button", { name: "Deactivate web-server" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Activate web-server" }));
+    await screen.findByRole("button", { name: "Deactivate web-server" });
+    expect(bodies.map((body) => JSON.parse(body))).toEqual([{ active: false }, { active: true }]);
+  });
+
+  it("hides the lane toggle without manage_profiles", async () => {
+    session.capabilities = ["read_profiles"];
+    stubRoutes([
+      ["GET /api/v1/cas", jsonResponse(200, CAS)],
+      ["GET /api/v1/profiles", jsonResponse(200, [{ ...WEB_SERVER, active: true }])],
+    ]);
+    render(<AdminProfiles />);
+    await screen.findByText("web-server");
+    expect(screen.queryByRole("button", { name: /Deactivate web-server/ })).toBeNull();
+  });
 });

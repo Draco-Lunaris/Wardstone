@@ -354,6 +354,35 @@ export function deleteProfile(id: string): Promise<void> {
   });
 }
 
+/** `PUT /api/v1/profiles/{id}/active` — 204. Retires (`false`) or
+ * re-enables (`true`) a profile's lane: an inactive profile issues nothing
+ * and has no ACME directory; its certificates still revoke. */
+export function setProfileActive(id: string, active: boolean): Promise<void> {
+  return apiFetch<void>(`/api/v1/profiles/${encodeURIComponent(id)}/active`, {
+    method: "PUT",
+    body: JSON.stringify({ active }),
+  });
+}
+
+// # CAs (crates/ws-api/src/routes/cas.rs)
+
+/** The `POST /api/v1/cas` body for a ROOT (the only kind this form makes;
+ * sub-CAs stay on the API). */
+export interface CreateRootCaBody {
+  name: string;
+  subject: string;
+  key_type: string;
+  is_root: true;
+}
+
+/** `POST /api/v1/cas` — 201. The CA key is generated and sealed server-side. */
+export function createRootCa(body: CreateRootCaBody): Promise<void> {
+  return apiFetch<void>("/api/v1/cas", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
 // # Users (crates/ws-api/src/routes/users.rs)
 
 /** The role spellings the wire accepts (`Role`'s serde names). */
