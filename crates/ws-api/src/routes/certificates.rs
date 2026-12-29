@@ -256,9 +256,20 @@ async fn issue_attempt(
     // custody — legacy file mode on a plaintext volume, the unlocked
     // RAM custody on a sealed instance.
     let keystore = state.keystore()?;
+    // The keygen guard runs BEFORE the transaction opens: a refused
+    // request must never hold a pooled connection or queue on the
+    // profile's row lock, or a burst of generating requests on one
+    // profile would drain the pool and stall every other route. Only the
+    // server-side generation path (no CSR) is gated; the permit rides
+    // into the blocking closure and drops with it once the key is minted.
+    let permit = if body.csr_pem.is_none() {
+        state.keygen_permit(leaf_key_type(revision.key_type.as_str())?)?
+    } else {
+        None
+    };
     let mut tx = state.pool.begin().await?;
     let issued = issue_in_tx(
-        state, &mut tx, keystore, &profile, &ca, &revision, body, actor, cert_id, audit_id,
+        &mut tx, keystore, permit, &profile, &ca, &revision, body, actor, cert_id, audit_id,
     )
     .await;
     let issued = match issued {
@@ -381,9 +392,9 @@ async fn record_refusal(
 /// current revision.
 #[allow(clippy::too_many_arguments)]
 async fn issue_in_tx(
-    state: &AppState,
     exec: &mut sqlx::PgConnection,
     keystore: KeyStore,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
     profile: &ProfileModel,
     ca: &CaModel,
     revision: &ProfileRevisionModel,
@@ -466,14 +477,6 @@ async fn issue_in_tx(
     // — a slow keygen must not stall the runtime's worker threads. The
     // keystore custody moves into the task; the transaction stays open
     // meanwhile (a slow signing merely extends the transaction).
-    // The keygen guard: only the server-side generation path (no CSR) is
-    // gated; the permit rides into the blocking closure and drops with it
-    // once the key is minted.
-    let permit = if body.csr_pem.is_none() {
-        state.keygen_permit(leaf_key_type(revision.key_type.as_str())?)?
-    } else {
-        None
-    };
     let signed = spawn_signing(
         permit,
         keystore,
@@ -962,8 +965,15 @@ pub async fn pull_certificate(
         // it stays claimable. The keystore opens through the state's
         // custody before the transaction begins.
         let keystore = state.keystore()?;
+        // The keygen guard before the profile's row lock, as in
+        // `issue_attempt`: a busy refusal is immediate, never a queue.
+        let permit = if issued.csr_pem.is_none() {
+            state.keygen_permit(leaf_key_type(revision.key_type.as_str())?)?
+        } else {
+            None
+        };
         let Some(response) = issue_in_tx(
-            state, &mut tx, keystore, &profile, &ca, &revision, &issued, &actor, cert_id, audit_id,
+            &mut tx, keystore, permit, &profile, &ca, &revision, &issued, &actor, cert_id, audit_id,
         )
         .await?
         else {

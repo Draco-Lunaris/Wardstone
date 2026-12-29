@@ -3029,6 +3029,98 @@ async fn a_third_concurrent_keygen_gets_503_keygen_busy_while_health_stays_respo
     fx.cleanup().await;
 }
 
+/// The keygen guard bounds requests on ONE profile too: while a generating
+/// request holds the last permit and waits on the profile's row lock, the
+/// next request must be refused `keygen_busy` at once — not queue on the
+/// same lock holding a pooled connection (ten of those would starve the
+/// pool and stall login).
+#[tokio::test]
+#[ignore = "requires a live Postgres; run with --include-ignored and DATABASE_URL set"]
+async fn a_busy_keygen_refuses_before_it_queues_on_the_profiles_row_lock() {
+    let _db = lock_db().await;
+    let mut fx = fixture().await;
+    let (_ecdsa_profile_id, ca_id) = setup_profile_and_ca(&fx).await;
+    let token = admin_token(&fx);
+
+    let created = post_json(
+        &fx,
+        "/api/v1/profiles",
+        Some(&token),
+        json!({
+            "name": "rsa3072-lock-profile",
+            "description": "rsa-3072 keygen vs the row lock",
+            "issuing_ca_id": ca_id,
+            "key_type": "rsa3072",
+            "key_usages": ["digital_signature"],
+            "eku": ["server_auth"],
+            "lifetime_days": 30,
+            "san_patterns": ["wardstone.test", "*.wardstone.test"]
+        }),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED, "create profile");
+    let created: Value = serde_json::from_slice(
+        &axum::body::to_bytes(created.into_body(), 1 << 20)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let profile_id = created["id"].as_str().unwrap().parse::<Uuid>().unwrap();
+
+    // Leave exactly ONE permit free, and hold the profile's row lock from
+    // another connection so the first request stalls after taking it.
+    let free = fx.state.keygen.available_permits();
+    let held = fx
+        .state
+        .keygen
+        .clone()
+        .try_acquire_many_owned((free - 1) as u32)
+        .expect("the test takes all but one keygen permit");
+    let mut locker = fx.pool.begin().await.expect("open the locking transaction");
+    sqlx::query("SELECT id FROM profiles WHERE id = $1 FOR UPDATE")
+        .bind(profile_id)
+        .fetch_one(&mut *locker)
+        .await
+        .expect("lock the profile row");
+
+    let request = || {
+        post_json(
+            &fx,
+            "/api/v1/certificates",
+            Some(&token),
+            json!({
+                "profile_id": profile_id,
+                "subject_cn": "host.wardstone.test",
+                "sans": ["host.wardstone.test"]
+            }),
+        )
+    };
+    let (first, second) = tokio::join!(request(), async {
+        // Let the first request reach the lock, then ask again.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let second = tokio::time::timeout(std::time::Duration::from_secs(3), request()).await;
+        locker.commit().await.expect("release the row lock");
+        second
+    });
+    drop(held);
+    let second = second.expect("the second request must be refused, not queued on the row lock");
+    assert_eq!(second.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(second.into_body(), 1 << 20)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(error_code(&body), "keygen_busy");
+    assert_eq!(
+        first.status(),
+        StatusCode::OK,
+        "the lock holder still issues"
+    );
+
+    fx.cleanup().await;
+}
+
 /// Health and metrics are public and cheap.
 #[tokio::test]
 #[ignore = "requires a live Postgres; run with --include-ignored and DATABASE_URL set"]
