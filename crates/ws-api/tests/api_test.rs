@@ -5567,6 +5567,37 @@ async fn unregistered_key_type_is_refused_on_profile_create_and_ca_create() {
     fx.cleanup().await;
 }
 
+/// A profile name becomes an ACME URL segment: reserved words and unsafe
+/// shapes are refused at create with a 400.
+#[tokio::test]
+#[ignore = "requires a live Postgres; run with --include-ignored and DATABASE_URL set"]
+async fn reserved_and_unsafe_profile_names_are_refused_on_create() {
+    let _db = lock_db().await;
+    let mut fx = fixture().await;
+    let (_profile_id, ca_id) = setup_profile_and_ca(&fx).await;
+    let token = admin_token(&fx);
+    let mut statuses = Vec::new();
+    for name in ["lanes", "Has Space", "x/y"] {
+        let res = post_json(
+            &fx,
+            "/api/v1/profiles",
+            Some(&token),
+            json!({
+                "name": name, "description": "d", "issuing_ca_id": ca_id,
+                "key_type": "ecdsa-p256", "key_usages": ["digital_signature"],
+                "eku": ["server_auth"], "lifetime_days": 30,
+                "san_patterns": ["wardstone.test"]
+            }),
+        )
+        .await;
+        statuses.push((name, res.status()));
+    }
+    fx.cleanup().await;
+    for (name, status) in statuses {
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{name:?}");
+    }
+}
+
 /// An RSA-1024 CSR (below the policy floor), self-signature valid.
 const RSA1024_CSR_PEM: &str = "\
 -----BEGIN CERTIFICATE REQUEST-----

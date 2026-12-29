@@ -209,6 +209,10 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route("/{tenant}/acct/{account}", post(account_url))
         .route("/{tenant}/acct/{account}/orders", post(account_orders))
         .route("/{tenant}/new-order", post(new_order))
+        // Lanes: a profile's own directory, and the new-order URL it
+        // advertises (the profile is fixed by the URL).
+        .route("/{tenant}/{profile}/directory", get(lane_directory))
+        .route("/{tenant}/lanes/{profile}/new-order", post(lane_new_order))
         .route("/{tenant}/orders/{order}", post(order_url))
         .route("/{tenant}/orders/{order}/finalize", post(finalize_order))
         .route(
@@ -271,13 +275,39 @@ async fn directory(
     State(state): State<AppState>,
     Path(tenant_name): Path<String>,
 ) -> Result<Response, AcmeProblem> {
-    let tenant = resolve_tenant(&state, &tenant_name).await?;
-    let base = public_base(&state)?;
+    directory_for(&state, &tenant_name, None).await
+}
+
+/// `GET /acme/{tenant}/{profile}/directory` — a lane's directory: the same
+/// object with `newOrder` pointing at the lane's own URL. Accounts stay
+/// tenant-scoped, so every other URL is the shared tenant one. An unknown
+/// or inactive profile is the same 404.
+async fn lane_directory(
+    State(state): State<AppState>,
+    Path((tenant_name, profile)): Path<(String, String)>,
+) -> Result<Response, AcmeProblem> {
+    directory_for(&state, &tenant_name, Some(&profile)).await
+}
+
+async fn directory_for(
+    state: &AppState,
+    tenant_name: &str,
+    lane: Option<&str>,
+) -> Result<Response, AcmeProblem> {
+    let tenant = resolve_tenant(state, tenant_name).await?;
+    let base = public_base(state)?;
     let tenant_base = format!("{base}/acme/{}", tenant.name);
+    let new_order_url = match lane {
+        None => format!("{tenant_base}/new-order"),
+        Some(profile) => {
+            lane_profile(state, &tenant, profile).await?;
+            format!("{tenant_base}/lanes/{profile}/new-order")
+        }
+    };
     let directory = json!({
         "newNonce": format!("{base}/acme/new-nonce"),
         "newAccount": format!("{tenant_base}/new-account"),
-        "newOrder": format!("{tenant_base}/new-order"),
+        "newOrder": new_order_url,
         "revokeCert": format!("{tenant_base}/revoke-cert"),
         "keyChange": format!("{tenant_base}/key-change"),
     });
@@ -1081,9 +1111,47 @@ async fn new_order(
     Path(tenant_name): Path<String>,
     raw: Bytes,
 ) -> Result<Response, AcmeProblem> {
+    new_order_for(state, tenant_name, None, raw).await
+}
+
+/// `POST /acme/{tenant}/lanes/{profile}/new-order` — the order front door
+/// for one lane: the profile comes from the URL (a `profile` member that
+/// disagrees is `malformed`), and the JWS must be bound to THIS URL.
+async fn lane_new_order(
+    State(state): State<AppState>,
+    Path((tenant_name, profile)): Path<(String, String)>,
+    raw: Bytes,
+) -> Result<Response, AcmeProblem> {
+    new_order_for(state, tenant_name, Some(profile), raw).await
+}
+
+/// The tenant's ACTIVE profile a lane URL names, or the lane 404.
+async fn lane_profile(state: &AppState, tenant: &Tenant, profile: &str) -> Result<(), AcmeProblem> {
+    let found = ProfileRepo::new()
+        .get_by_name(&state.pool, tenant.id, profile)
+        .await?
+        .filter(|profile| profile.active);
+    match found {
+        Some(_) => Ok(()),
+        None => Err(AcmeProblem::not_found("no such lane")),
+    }
+}
+
+async fn new_order_for(
+    state: AppState,
+    tenant_name: String,
+    lane: Option<String>,
+    raw: Bytes,
+) -> Result<Response, AcmeProblem> {
     let tenant = resolve_tenant(&state, &tenant_name).await?;
     let base = public_base(&state)?;
-    let expected_url = format!("{base}/acme/{}/new-order", tenant.name);
+    if let Some(profile) = lane.as_deref() {
+        lane_profile(&state, &tenant, profile).await?;
+    }
+    let expected_url = match lane.as_deref() {
+        None => format!("{base}/acme/{}/new-order", tenant.name),
+        Some(profile) => format!("{base}/acme/{}/lanes/{profile}/new-order", tenant.name),
+    };
     let raw = flattened_to_compact(as_str(&raw)?)?;
     let raw = raw.as_str();
 
@@ -1107,18 +1175,30 @@ async fn new_order(
     // `profile_name` accepted underneath it; both present and disagreeing
     // is `malformed` — the request would otherwise silently order under
     // whichever one wins). The profile must be the tenant's.
-    let profile_name = match (body.profile.as_deref(), body.profile_name.as_deref()) {
+    let member = match (body.profile.as_deref(), body.profile_name.as_deref()) {
         (Some(a), Some(b)) if a != b => {
             return Err(AcmeProblem::malformed(
                 "the profile and profile_name members carry different profiles; \
                  send exactly one",
             ));
         }
-        (Some(a), _) => a,
-        (None, Some(b)) => b,
+        (Some(a), _) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    // A lane URL fixes the profile; a member naming another one is refused
+    // rather than silently overridden.
+    let profile_name = match (lane.as_deref(), member) {
+        (Some(lane), Some(member)) if lane != member => {
+            return Err(AcmeProblem::malformed(
+                "the profile member conflicts with the lane this order was posted to",
+            ));
+        }
+        (Some(lane), _) => lane,
+        (None, Some(member)) => member,
         (None, None) => DEFAULT_ORDER_PROFILE,
     };
-    ProfileRepo::new()
+    let ordered_profile = ProfileRepo::new()
         .get_by_name(&state.pool, tenant.id, profile_name)
         .await?
         .ok_or_else(|| {
@@ -1126,6 +1206,11 @@ async fn new_order(
                 "the profile {profile_name:?} does not exist in this tenant"
             ))
         })?;
+    if !ordered_profile.active {
+        return Err(AcmeProblem::malformed(format!(
+            "the profile {profile_name:?} is inactive and takes no new orders"
+        )));
+    }
 
     let not_before = rfc3339_member(&body.not_before, "notBefore")?;
     let not_after = rfc3339_member(&body.not_after, "notAfter")?;

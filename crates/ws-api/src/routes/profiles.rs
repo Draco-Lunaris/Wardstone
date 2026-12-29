@@ -304,6 +304,8 @@ async fn create_profile(
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .ok_or_else(|| ApiError::bad_request("a profile name is required"))?;
+    ws_core::profile_name::validate_profile_name(name)
+        .map_err(|err| ApiError::bad_request(err.to_string()))?;
     validate_policy(&body)?;
 
     let profile_id = Uuid::new_v4();

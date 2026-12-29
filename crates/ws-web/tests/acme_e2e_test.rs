@@ -839,6 +839,11 @@ async fn audit_rows(env: &Env, action: &str) -> Vec<(String, String, String, Str
 /// allow-list — the plain DNS name plus its `*.` wildcard, so BOTH e2e
 /// identifier shapes (host… and *.…) fall inside the profile's SAN policy.
 async fn seed_issuing_profile(env: &Env, issuing_ca_id: Uuid) {
+    seed_issuing_profile_named(env, "web-server", issuing_ca_id).await;
+}
+
+/// [`seed_issuing_profile`] under a caller-chosen profile name (a lane).
+async fn seed_issuing_profile_named(env: &Env, name: &str, issuing_ca_id: Uuid) {
     let profile_id = Uuid::new_v4();
     let revision_id = Uuid::new_v4();
     let mut tx = env
@@ -852,7 +857,7 @@ async fn seed_issuing_profile(env: &Env, issuing_ca_id: Uuid) {
             &ProfileModel {
                 id: profile_id,
                 tenant_id: env.tenant_id,
-                name: "web-server".to_owned(),
+                name: name.to_owned(),
                 description: None,
                 current_revision_id: Some(revision_id),
                 created_at: chrono::Utc::now(),
@@ -891,6 +896,11 @@ async fn seed_issuing_profile(env: &Env, issuing_ca_id: Uuid) {
 /// the `cas` row the CA choice needs. Returns the root certificate PEM —
 /// the chain tail the download body must carry.
 async fn seed_root_ca(env: &Env) -> (String, Uuid) {
+    seed_root_ca_named(env, "e2e-test-root").await
+}
+
+/// [`seed_root_ca`] under a caller-chosen CA name (a second root).
+async fn seed_root_ca_named(env: &Env, ca_name: &str) -> (String, Uuid) {
     let mut keystore = KeyStore::open_unlocked(
         &env.keys_dir,
         ws_secmem::global()
@@ -901,8 +911,8 @@ async fn seed_root_ca(env: &Env) -> (String, Uuid) {
     .expect("open the fixture keystore");
     let created = create_root(
         &CaSpec {
-            name: "e2e-test-root".to_owned(),
-            subject: "Wardstone ACME E2E Root".to_owned(),
+            name: ca_name.to_owned(),
+            subject: format!("Wardstone ACME E2E Root {ca_name}"),
             key_type: KeyAlg::Ed25519,
             lifetime: CaLifetime::Root,
         },
@@ -915,15 +925,15 @@ async fn seed_root_ca(env: &Env) -> (String, Uuid) {
             &CaModel {
                 id: created.key_pair_id,
                 tenant_id: env.tenant_id,
-                name: "e2e-test-root".to_owned(),
-                subject: "CN=Wardstone ACME E2E Root".to_owned(),
+                name: ca_name.to_owned(),
+                subject: format!("CN=Wardstone ACME E2E Root {ca_name}"),
                 is_root: true,
                 parent_id: None,
                 key_type: KeyAlg::Ed25519,
                 not_before: chrono::Utc::now(),
                 not_after: chrono::Utc::now() + chrono::Duration::days(3650),
                 cert_pem: created.cert_pem.clone(),
-                key_file: "tests/e2e-test-root".to_owned(),
+                key_file: format!("tests/{ca_name}"),
                 created_at: chrono::Utc::now(),
             },
         )
@@ -1796,4 +1806,79 @@ async fn second_order_reuses_authorizations() {
         "the first order minted its own authorization"
     );
     assert_eq!(created_audits[0].4["minted_authorization_count"], 1);
+}
+
+/// PQC agility Task 9: a stock client pointed at a LANE directory
+/// discovers the lane's `newOrder` URL, orders there, and the certificate
+/// chains to the lane profile's (second) root, not the default lane's.
+#[tokio::test]
+#[ignore = "requires a live Postgres; run with --include-ignored and DATABASE_URL set"]
+async fn a_client_on_a_lane_directory_is_issued_from_the_lanes_ca() {
+    let _db = lock_db().await;
+    let mut env = env().await;
+    let key = KeyFixture::rsa2048();
+    enroll_account(&env, key).await;
+    let (default_root, default_id) = seed_root_ca(&env).await;
+    seed_issuing_profile(&env, default_id).await;
+    let (lane_root, lane_id) = seed_root_ca_named(&env, "e2e-lane-root").await;
+    seed_issuing_profile_named(&env, "web-server-ecdsa", lane_id).await;
+
+    let directory = get_through_web(
+        &env,
+        &format!("/acme/{E2E_TENANT}/web-server-ecdsa/directory"),
+    )
+    .await;
+    let directory_status = directory.status();
+    let directory_body = body_json(directory).await;
+    let new_order_url = directory_body["newOrder"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+
+    let identifier = format!("lane.{E2E_DOMAIN}");
+    let response = kid_post(
+        &env,
+        key,
+        &new_order_url,
+        &json!({"identifiers": [{"type": "dns", "value": identifier}]}),
+    )
+    .await;
+    let created = response.status();
+    let order_id = tail_uuid(
+        response
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("/00000000-0000-0000-0000-000000000000"),
+    );
+    let order_body = body_json(response).await;
+    let finalized = if created == StatusCode::CREATED {
+        let _token = settle_http01(&env, key, &order_body).await;
+        let ready = poll_order_ready(&env, key, order_id).await;
+        assert_eq!(ready["status"], "ready");
+        let (status, body) = finalize(&env, key, order_id, &identifier, &[&identifier]).await;
+        let (_, _, chain) = download_certificate(&env, key, order_id).await;
+        Some((status, body, chain))
+    } else {
+        None
+    };
+    env.cleanup().await;
+
+    assert_eq!(directory_status, StatusCode::OK);
+    assert!(
+        new_order_url.ends_with("/lanes/web-server-ecdsa/new-order"),
+        "{new_order_url}"
+    );
+    assert_eq!(created, StatusCode::CREATED, "{order_body}");
+    assert_eq!(order_body["profile"], "web-server-ecdsa");
+    let (status, body, chain) = finalized.expect("the lane order was created");
+    assert_eq!(status, StatusCode::OK, "finalize: {body}");
+    assert!(
+        chain.contains(lane_root.trim()),
+        "chain ends at the lane root"
+    );
+    assert!(
+        !chain.contains(default_root.trim()),
+        "and never carries the default lane's root"
+    );
 }

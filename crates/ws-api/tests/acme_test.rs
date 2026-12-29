@@ -4294,11 +4294,17 @@ async fn seed_issuing_profile(fixture: &Fixture, name: &str, issuing_ca_id: Uuid
 /// certificate PEM — the chain tail the download body must carry — and the
 /// CA's id (the lane the issuing profile binds to).
 async fn seed_root_ca(fixture: &Fixture) -> (String, Uuid) {
+    seed_root_ca_named(fixture, "acme-test-root").await
+}
+
+/// [`seed_root_ca`] under a caller-chosen CA name (a lane test binds two
+/// profiles to two different roots).
+async fn seed_root_ca_named(fixture: &Fixture, ca_name: &str) -> (String, Uuid) {
     let mut keystore = fixture.state.keystore().expect("open the fixture keystore");
     let created = create_root(
         &CaSpec {
-            name: "acme-test-root".to_owned(),
-            subject: "Wardstone ACME Test Root".to_owned(),
+            name: ca_name.to_owned(),
+            subject: format!("Wardstone ACME Test Root {ca_name}"),
             key_type: KeyAlg::Ed25519,
             lifetime: CaLifetime::Root,
         },
@@ -4311,15 +4317,15 @@ async fn seed_root_ca(fixture: &Fixture) -> (String, Uuid) {
             &CaModel {
                 id: created.key_pair_id,
                 tenant_id: fixture.tenant_id,
-                name: "acme-test-root".to_owned(),
-                subject: "CN=Wardstone ACME Test Root".to_owned(),
+                name: ca_name.to_owned(),
+                subject: format!("CN=Wardstone ACME Test Root {ca_name}"),
                 is_root: true,
                 parent_id: None,
                 key_type: KeyAlg::Ed25519,
                 not_before: chrono::Utc::now(),
                 not_after: chrono::Utc::now() + chrono::Duration::days(3650),
                 cert_pem: created.cert_pem.clone(),
-                key_file: "tests/acme-test-root".to_owned(),
+                key_file: format!("tests/{ca_name}"),
                 created_at: chrono::Utc::now(),
             },
         )
@@ -5087,4 +5093,348 @@ async fn a_kid_from_another_tenant_fails_the_lookup() {
         body["type"], "urn:ietf:params:acme:error:accountDoesNotExist",
         "a foreign-tenant kid is a lookup failure, never a cross-tenant account"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Per-profile lanes (PQC agility, Task 9)
+// ---------------------------------------------------------------------------
+
+/// A kid-signed new-order POST to a LANE url, the JWS bound to
+/// `signed_for` (normally the same lane url).
+async fn post_lane_order(
+    fixture: &Fixture,
+    key: &KeyFixture,
+    lane: &str,
+    signed_for: &str,
+    payload: Value,
+) -> TestResponse {
+    let nonce = fetch_nonce(fixture).await;
+    let jws = acme_common::sign_acme_request(
+        key,
+        &Identity::Kid(account_url(&thumb_of(key))),
+        &nonce,
+        &format!("{PUBLIC_URL}/acme/{ACME_TENANT}/lanes/{signed_for}/new-order"),
+        &payload,
+    );
+    send(
+        fixture,
+        acme_post(&format!("/acme/{ACME_TENANT}/lanes/{lane}/new-order"), &jws),
+    )
+    .await
+}
+
+fn lane_identifiers(name: &str) -> Value {
+    json!({"identifiers": [{"type": "dns", "value": name}]})
+}
+
+#[tokio::test]
+#[ignore = "requires a live Postgres; run with --include-ignored and DATABASE_URL set"]
+async fn lane_directory_advertises_the_lane_new_order_url() {
+    let _db = lock_db().await;
+    let mut fx = fixture().await;
+    seed_profile(&fx, "web-server-ecdsa").await;
+
+    let response = send(
+        &fx,
+        plain_get(&format!("/acme/{ACME_TENANT}/web-server-ecdsa/directory")),
+    )
+    .await;
+    let status = response.status();
+    let has_nonce = response.headers().get("replay-nonce").is_some();
+    let directory = body_json(response).await;
+    fx.cleanup().await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(has_nonce, "the lane directory carries a Replay-Nonce too");
+    assert_eq!(
+        directory["newOrder"],
+        json!(format!(
+            "{PUBLIC_URL}/acme/{ACME_TENANT}/lanes/web-server-ecdsa/new-order"
+        ))
+    );
+    assert_eq!(
+        directory["newAccount"],
+        json!(format!("{PUBLIC_URL}/acme/{ACME_TENANT}/new-account")),
+        "accounts stay tenant-scoped"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a live Postgres; run with --include-ignored and DATABASE_URL set"]
+async fn the_default_directory_still_selects_web_server() {
+    let _db = lock_db().await;
+    let mut fx = fixture().await;
+    let response = send(&fx, plain_get(&format!("/acme/{ACME_TENANT}/directory"))).await;
+    let directory = body_json(response).await;
+    fx.cleanup().await;
+    assert_eq!(
+        directory["newOrder"],
+        json!(format!("{PUBLIC_URL}/acme/{ACME_TENANT}/new-order"))
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a live Postgres; run with --include-ignored and DATABASE_URL set"]
+async fn an_unknown_lane_is_404() {
+    let _db = lock_db().await;
+    let mut fx = fixture().await;
+    let directory = send(
+        &fx,
+        plain_get(&format!("/acme/{ACME_TENANT}/no-such-lane/directory")),
+    )
+    .await;
+    let directory_status = directory.status();
+    let key = rsa2048();
+    let (_thumb, created) = create_account(&fx, key).await;
+    let order = post_lane_order(
+        &fx,
+        key,
+        "no-such-lane",
+        "no-such-lane",
+        lane_identifiers("a.wardstone.test"),
+    )
+    .await;
+    let order_status = order.status();
+    fx.cleanup().await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    assert_eq!(directory_status, StatusCode::NOT_FOUND);
+    assert_eq!(order_status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+#[ignore = "requires a live Postgres; run with --include-ignored and DATABASE_URL set"]
+async fn an_order_placed_at_a_lane_url_issues_from_that_profile_and_its_ca() {
+    let _db = lock_db().await;
+    let mut fx = fixture().await;
+    let key = rsa2048();
+    let first_root = setup_issuance(&fx, key).await;
+    let (second_root, second_id) = seed_root_ca_named(&fx, "acme-lane-root").await;
+    seed_issuing_profile(&fx, "web-server-ecdsa", second_id).await;
+
+    let response = post_lane_order(
+        &fx,
+        key,
+        "web-server-ecdsa",
+        "web-server-ecdsa",
+        lane_identifiers("lane.wardstone.test"),
+    )
+    .await;
+    let created = response.status();
+    let order_id = Uuid::parse_str(&location_order_id(&response)).expect("the Location's id");
+    let order_body = body_json(response).await;
+    // Drive the order to ready the way the finalize tests do.
+    for authz in AcmeRepo::new()
+        .list_authorizations_by_order(&fx.pool, fx.tenant_id, order_id)
+        .await
+        .expect("authorizations")
+    {
+        AcmeRepo::new()
+            .update_authorization_status(
+                &fx.pool,
+                fx.tenant_id,
+                authz.id,
+                AcmeAuthorizationStatus::Valid,
+                Some(chrono::Utc::now() + chrono::Duration::days(30)),
+            )
+            .await
+            .expect("stamp valid");
+    }
+    AcmeRepo::new()
+        .update_order_status(
+            &fx.pool,
+            fx.tenant_id,
+            order_id,
+            AcmeOrderStatus::Ready,
+            None,
+            None,
+        )
+        .await
+        .expect("stamp ready");
+    let (status, finalize_body) =
+        finalize_with_csr(&fx, key, order_id, "lane.wardstone.test").await;
+    let download = kid_post_as_get(
+        &fx,
+        key,
+        &format!("{PUBLIC_URL}/acme/{ACME_TENANT}/orders/{order_id}/certificate"),
+    )
+    .await;
+    let chain = body_text(download).await;
+    fx.cleanup().await;
+
+    assert_eq!(created, StatusCode::CREATED, "{order_body}");
+    assert_eq!(order_body["profile"], "web-server-ecdsa");
+    assert_eq!(status, StatusCode::OK, "{finalize_body}");
+    let leaf = chain
+        .split_inclusive("-----END CERTIFICATE-----")
+        .next()
+        .expect("the chain starts with the leaf")
+        .trim()
+        .to_owned();
+    assert!(
+        openssl_verifies(&leaf, &second_root),
+        "the lane's certificate chains to the lane's CA"
+    );
+    assert!(
+        !openssl_verifies(&leaf, &first_root),
+        "and NOT to the default lane's CA"
+    );
+}
+
+/// `openssl verify -CAfile <root> <leaf>` over scratch files.
+fn openssl_verifies(leaf_pem: &str, root_pem: &str) -> bool {
+    let dir = std::env::temp_dir().join(format!("ws-lane-verify-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    std::fs::write(dir.join("leaf.pem"), leaf_pem).expect("write leaf");
+    std::fs::write(dir.join("root.pem"), root_pem).expect("write root");
+    let ok = std::process::Command::new("openssl")
+        .args(["verify", "-CAfile"])
+        .arg(dir.join("root.pem"))
+        .arg(dir.join("leaf.pem"))
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false);
+    let _ = std::fs::remove_dir_all(&dir);
+    ok
+}
+
+#[tokio::test]
+#[ignore = "requires a live Postgres; run with --include-ignored and DATABASE_URL set"]
+async fn a_lane_order_with_a_conflicting_profile_member_is_refused_malformed() {
+    let _db = lock_db().await;
+    let mut fx = fixture().await;
+    let key = rsa2048();
+    let (_thumb, _created) = create_account(&fx, key).await;
+    seed_profile(&fx, "web-server").await;
+    seed_profile(&fx, "web-server-ecdsa").await;
+    let response = post_lane_order(
+        &fx,
+        key,
+        "web-server-ecdsa",
+        "web-server-ecdsa",
+        json!({
+            "identifiers": [{"type": "dns", "value": "a.wardstone.test"}],
+            "profile": "web-server",
+        }),
+    )
+    .await;
+    let status = response.status();
+    let problem = body_json(response).await;
+    let orders = order_count(&fx).await;
+    fx.cleanup().await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(problem["type"], "urn:ietf:params:acme:error:malformed");
+    assert_eq!(orders, 0, "no order is created");
+}
+
+#[tokio::test]
+#[ignore = "requires a live Postgres; run with --include-ignored and DATABASE_URL set"]
+async fn the_jws_url_must_match_the_lane_new_order_url() {
+    let _db = lock_db().await;
+    let mut fx = fixture().await;
+    let key = rsa2048();
+    let (_thumb, _created) = create_account(&fx, key).await;
+    seed_profile(&fx, "web-server").await;
+    seed_profile(&fx, "web-server-ecdsa").await;
+    // Signed for the default lane, posted to the ecdsa lane.
+    let nonce = fetch_nonce(&fx).await;
+    let jws = acme_common::sign_acme_request(
+        key,
+        &Identity::Kid(account_url(&thumb_of(key))),
+        &nonce,
+        &format!("{PUBLIC_URL}/acme/{ACME_TENANT}/new-order"),
+        &lane_identifiers("a.wardstone.test"),
+    );
+    let response = send(
+        &fx,
+        acme_post(
+            &format!("/acme/{ACME_TENANT}/lanes/web-server-ecdsa/new-order"),
+            &jws,
+        ),
+    )
+    .await;
+    let status = response.status();
+    let problem = body_json(response).await;
+    fx.cleanup().await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(problem["type"], "urn:ietf:params:acme:error:malformed");
+}
+
+#[tokio::test]
+#[ignore = "requires a live Postgres; run with --include-ignored and DATABASE_URL set"]
+async fn an_inactive_profiles_directory_is_404_and_its_new_order_is_refused() {
+    let _db = lock_db().await;
+    let mut fx = fixture().await;
+    let key = rsa2048();
+    let (_thumb, _created) = create_account(&fx, key).await;
+    seed_profile(&fx, "web-server").await;
+    seed_profile(&fx, "legacy").await;
+    let legacy = ProfileRepo::new()
+        .get_by_name(&fx.pool, fx.tenant_id, "legacy")
+        .await
+        .expect("read")
+        .expect("seeded");
+    ProfileRepo::new()
+        .set_active(&fx.pool, fx.tenant_id, legacy.id, false)
+        .await
+        .expect("retire the lane");
+
+    let directory = send(
+        &fx,
+        plain_get(&format!("/acme/{ACME_TENANT}/legacy/directory")),
+    )
+    .await;
+    let directory_status = directory.status();
+    let lane = post_lane_order(
+        &fx,
+        key,
+        "legacy",
+        "legacy",
+        lane_identifiers("a.wardstone.test"),
+    )
+    .await;
+    let lane_status = lane.status();
+    // The member-selected path is refused too (not just the lane URL).
+    let member = post_new_order(
+        &fx,
+        key,
+        json!({
+            "identifiers": [{"type": "dns", "value": "a.wardstone.test"}],
+            "profile": "legacy",
+        }),
+    )
+    .await;
+    let member_status = member.status();
+    let orders = order_count(&fx).await;
+    fx.cleanup().await;
+    assert_eq!(directory_status, StatusCode::NOT_FOUND);
+    assert_eq!(lane_status, StatusCode::NOT_FOUND);
+    assert_eq!(member_status, StatusCode::BAD_REQUEST);
+    assert_eq!(orders, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires a live Postgres; run with --include-ignored and DATABASE_URL set"]
+async fn an_order_in_flight_when_its_profile_is_deactivated_is_refused_at_finalize() {
+    let _db = lock_db().await;
+    let mut fx = fixture().await;
+    let key = rsa2048();
+    let _root = setup_issuance(&fx, key).await;
+    let order_id = mint_ready_order(&fx, key, "inflight.wardstone.test").await;
+    let profile = ProfileRepo::new()
+        .get_by_name(&fx.pool, fx.tenant_id, "web-server")
+        .await
+        .expect("read")
+        .expect("seeded");
+    ProfileRepo::new()
+        .set_active(&fx.pool, fx.tenant_id, profile.id, false)
+        .await
+        .expect("retire the lane");
+    let (status, body) = finalize_with_csr(&fx, key, order_id, "inflight.wardstone.test").await;
+    let certs = audit_rows(&fx, "cert_issued").await;
+    fx.cleanup().await;
+    assert!(
+        status.is_client_error(),
+        "finalize on a retired lane is refused: {status} {body}"
+    );
+    assert!(certs.is_empty(), "nothing was issued");
 }
