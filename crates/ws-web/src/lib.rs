@@ -38,6 +38,7 @@ pub mod locked;
 pub mod proxy;
 pub mod session;
 pub mod setup;
+pub mod tls_provider;
 pub mod tls_signer;
 pub mod ui;
 

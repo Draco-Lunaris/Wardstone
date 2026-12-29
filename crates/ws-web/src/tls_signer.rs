@@ -422,21 +422,23 @@ pub(crate) fn chain_from_pem(pem: &str) -> Result<Vec<CertificateDer<'static>>, 
 
 /// Build the rustls [`rustls::ServerConfig`] around `resolver`.
 ///
-/// The `ring` crypto provider is selected explicitly: the workspace pins
-/// BOTH rustls edges with default features OFF (see the workspace
-/// `Cargo.toml` — `aws-lc-rs` cannot build in this container image), and
-/// no global default is installed, so this process makes the choice
-/// per-config instead of relying on mutable process-wide state.
+/// The crypto provider comes from [`crate::tls_provider::crypto_provider`]
+/// — the single place it is chosen (aws-lc-rs, hybrid `X25519MLKEM768`
+/// first). It is passed explicitly: two providers are linked, so
+/// `ServerConfig::builder()` cannot pick one, and no process-wide default
+/// is installed. The custom [`ArenaKey`] signers are provider-independent
+/// (rustls accepts any `SigningKey`).
 ///
 /// No client certificate is accepted: the browser authenticates with its
 /// login, not with client certificates.
 pub fn rustls_server_config(resolver: Arc<SwapResolver>) -> Result<rustls::ServerConfig, CaError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    Ok(rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|err| CaError::X509(format!("tls: protocol versions: {err}")))?
-        .with_no_client_auth()
-        .with_cert_resolver(resolver))
+    Ok(
+        rustls::ServerConfig::builder_with_provider(crate::tls_provider::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|err| CaError::X509(format!("tls: protocol versions: {err}")))?
+            .with_no_client_auth()
+            .with_cert_resolver(resolver),
+    )
 }
 
 /// # Unit tests
