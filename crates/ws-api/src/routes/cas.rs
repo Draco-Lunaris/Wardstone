@@ -22,7 +22,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use ws_ca::ca::{certificate_validity, create_root, create_sub_ca, CaLifetime, CaSpec, CreatedCa};
-use ws_core::models::ca::{CaModel, KeyType};
+use ws_core::algorithms::KeyAlg;
+use ws_core::models::ca::CaModel;
 use ws_core::models::rbac::Capability;
 use ws_core::repo::audit_repo::AuditRepo;
 use ws_core::repo::ca_repo::CaRepo;
@@ -114,7 +115,7 @@ async fn create_ca(
     }
     let key_type = body
         .key_type
-        .parse::<KeyType>()
+        .parse::<KeyAlg>()
         .map_err(|_| ApiError::bad_request(format!("unknown CA key type {:?}", body.key_type)))?;
 
     // A sub-CA names its parent, which must exist in this tenant; a root

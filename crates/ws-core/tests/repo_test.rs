@@ -44,6 +44,7 @@ use sqlx::pool::PoolConnection;
 use sqlx::PgPool;
 use tokio::sync::Mutex;
 
+use ws_core::algorithms::KeyAlg;
 use ws_core::db::connect;
 use ws_core::error::CoreError;
 use ws_core::models::acme::{
@@ -51,7 +52,7 @@ use ws_core::models::acme::{
     AcmeChallengeModel, AcmeChallengeStatus, AcmeChallengeType, AcmeOrderModel, AcmeOrderStatus,
 };
 use ws_core::models::audit::{ActorType, AuditEntry, AuthMethod};
-use ws_core::models::ca::{CaModel, KeyType};
+use ws_core::models::ca::CaModel;
 use ws_core::models::certificate::{CertStatus, CertificateFilter, CertificateModel};
 use ws_core::models::credential::{
     OidcConfigModel, OneShotTokenModel, RefreshTokenModel, ServiceIdentityModel,
@@ -289,7 +290,7 @@ async fn ca_insert_get_list_roundtrip() {
         subject: "CN=Wardstone Test Root CA".to_string(),
         is_root: true,
         parent_id: None,
-        key_type: KeyType::Ed25519,
+        key_type: KeyAlg::Ed25519,
         not_before: ts("2026-01-01T00:00:00Z"),
         not_after: ts("2027-01-01T00:00:00Z"),
         cert_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n".to_string(),
@@ -374,7 +375,7 @@ fn cert_ca_model(tenant_id: uuid::Uuid) -> CaModel {
         subject: "CN=Wardstone Test Cert CA".to_string(),
         is_root: true,
         parent_id: None,
-        key_type: KeyType::Ed25519,
+        key_type: KeyAlg::Ed25519,
         not_before: ts("2026-01-01T00:00:00Z"),
         not_after: ts("2027-01-01T00:00:00Z"),
         cert_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n".to_string(),
@@ -1145,7 +1146,7 @@ async fn test_ocsp_response_roundtrip() {
         subject: "CN=Wardstone Test OCSP CA".to_string(),
         is_root: true,
         parent_id: None,
-        key_type: KeyType::Ed25519,
+        key_type: KeyAlg::Ed25519,
         not_before: ts("2026-01-01T00:00:00Z"),
         not_after: ts("2027-01-01T00:00:00Z"),
         cert_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n".to_string(),
@@ -1313,7 +1314,7 @@ async fn tenant_fk_rejects_mismatched_tenant_child_row() {
         subject: "CN=Wardstone Test Tenant-FK CA".to_string(),
         is_root: true,
         parent_id: None,
-        key_type: KeyType::Ed25519,
+        key_type: KeyAlg::Ed25519,
         not_before: ts("2026-01-01T00:00:00Z"),
         not_after: ts("2027-01-01T00:00:00Z"),
         cert_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n".to_string(),
@@ -2805,7 +2806,7 @@ fn acme_ca_model(tenant_id: uuid::Uuid) -> CaModel {
         subject: "CN=Wardstone Test ACME CA".to_string(),
         is_root: true,
         parent_id: None,
-        key_type: KeyType::Ed25519,
+        key_type: KeyAlg::Ed25519,
         not_before: ts("2026-01-01T00:00:00Z"),
         not_after: ts("2027-01-01T00:00:00Z"),
         cert_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n".to_string(),

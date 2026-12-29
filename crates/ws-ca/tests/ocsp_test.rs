@@ -27,13 +27,12 @@ use std::process::Command;
 
 use chrono::{Duration, Utc};
 use sha1::{Digest, Sha1};
-use ws_ca::ca::{create_root, CaLifetime, CaSpec, CreatedCa, KeyType};
+use ws_ca::ca::{create_root, CaLifetime, CaSpec, CreatedCa, KeyAlg};
 use ws_ca::crl::CrlReason;
 use ws_ca::issue::{
     sign_leaf_with, ExtKeyUsagePurpose, IssuedLeaf, KeyUsagePurpose, LeafSpec, SanEntry,
 };
 use ws_ca::keystore::KeyStore;
-use ws_ca::leafkey::LeafKeyType;
 use ws_ca::ocsp::{build_ocsp_response, OcspResponseSpec, OcspStatus};
 use x509_parser::certificate::X509Certificate;
 use x509_parser::pem::parse_x509_pem;
@@ -64,7 +63,7 @@ fn root_spec() -> CaSpec {
     CaSpec {
         name: "ocsp-test-root".to_owned(),
         subject: "Wardstone Test OCSP Root".to_owned(),
-        key_type: KeyType::Ed25519,
+        key_type: KeyAlg::Ed25519,
         lifetime: CaLifetime::Root,
     }
 }
@@ -92,7 +91,7 @@ fn issue_leaf(root: &CreatedCa) -> IssuedLeaf {
             sans: vec![SanEntry::Dns("leaf.example".to_owned())],
             key_usages: vec![KeyUsagePurpose::DigitalSignature],
             ekus: vec![ExtKeyUsagePurpose::ServerAuth],
-            key_type: LeafKeyType::EcdsaP256,
+            key_type: KeyAlg::EcdsaP256,
             lifetime: Duration::days(30),
             subject_cn: None,
             serial: LEAF_SERIAL,
@@ -827,7 +826,7 @@ fn test_ocsp_response_rejects_mismatched_ca_key() {
         &CaSpec {
             name: "ocsp-test-other".to_owned(),
             subject: "Wardstone Test OCSP Other Root".to_owned(),
-            key_type: KeyType::Ed25519,
+            key_type: KeyAlg::Ed25519,
             lifetime: CaLifetime::Root,
         },
         &mut ks,
@@ -934,7 +933,7 @@ fn test_ocsp_response_from_ecdsa_root_verifies() {
         &CaSpec {
             name: "ocsp-ecdsa-root".to_owned(),
             subject: "Wardstone Test OCSP Root ECDSA".to_owned(),
-            key_type: KeyType::EcdsaP256,
+            key_type: KeyAlg::EcdsaP256,
             lifetime: CaLifetime::Root,
         },
         &mut ks,

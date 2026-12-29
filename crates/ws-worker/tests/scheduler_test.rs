@@ -38,7 +38,7 @@ use std::sync::OnceLock;
 use sqlx::pool::PoolConnection;
 use sqlx::PgPool;
 use tokio::sync::Mutex;
-use ws_ca::ca::{create_root, CaLifetime, CaSpec, KeyType};
+use ws_ca::ca::{create_root, CaLifetime, CaSpec, KeyAlg};
 use ws_ca::keystore::KeyStore;
 use ws_core::db::connect;
 use ws_core::models::ca::CaModel;
@@ -142,7 +142,7 @@ fn root_spec() -> CaSpec {
     CaSpec {
         name: WORKER_CA_NAME.to_owned(),
         subject: "Wardstone Test Worker Root".to_owned(),
-        key_type: KeyType::Ed25519,
+        key_type: KeyAlg::Ed25519,
         lifetime: CaLifetime::Root,
     }
 }
@@ -268,7 +268,7 @@ async fn test_scheduler_regenerates_on_revocation() {
         subject: "CN=Wardstone Test Worker Root".to_string(),
         is_root: true,
         parent_id: None,
-        key_type: KeyType::Ed25519,
+        key_type: KeyAlg::Ed25519,
         not_before: chrono::Utc::now() - chrono::Duration::days(1),
         not_after: chrono::Utc::now() + chrono::Duration::days(365),
         cert_pem: root.cert_pem.clone(),
@@ -430,7 +430,7 @@ async fn test_regen_isolates_a_failing_ca() {
         subject: "CN=Wardstone Test Worker Root".to_string(),
         is_root: true,
         parent_id: None,
-        key_type: KeyType::Ed25519,
+        key_type: KeyAlg::Ed25519,
         not_before: chrono::Utc::now() - chrono::Duration::days(1),
         not_after: chrono::Utc::now() + chrono::Duration::days(365),
         cert_pem: root.cert_pem.clone(),
@@ -519,7 +519,7 @@ async fn insert_ca(
         subject: format!("CN={name}"),
         is_root: true,
         parent_id: None,
-        key_type: KeyType::Ed25519,
+        key_type: KeyAlg::Ed25519,
         not_before: chrono::Utc::now() - chrono::Duration::days(1),
         not_after: chrono::Utc::now() + chrono::Duration::days(365),
         cert_pem: root.cert_pem.clone(),
@@ -667,7 +667,7 @@ async fn test_regen_counts_only_cas_with_work() {
         &CaSpec {
             name: "rt-worker-ca-quiet".to_owned(),
             subject: "Wardstone Test Worker Quiet Root".to_owned(),
-            key_type: KeyType::Ed25519,
+            key_type: KeyAlg::Ed25519,
             lifetime: CaLifetime::Root,
         },
         &mut keystore,
@@ -1062,7 +1062,7 @@ async fn insert_unprovisioned_ca(
         subject: format!("CN={name}"),
         is_root: true,
         parent_id: None,
-        key_type: KeyType::Ed25519,
+        key_type: KeyAlg::Ed25519,
         not_before: chrono::Utc::now() - chrono::Duration::days(1),
         not_after: chrono::Utc::now() + chrono::Duration::days(365),
         cert_pem: cert_pem.to_string(),
@@ -1296,7 +1296,7 @@ async fn a_crl_batch_unwraps_the_ca_key_once() {
         subject: "CN=Wardstone Test Worker Root".to_string(),
         is_root: true,
         parent_id: None,
-        key_type: KeyType::Ed25519,
+        key_type: KeyAlg::Ed25519,
         not_before: chrono::Utc::now() - chrono::Duration::days(1),
         not_after: chrono::Utc::now() + chrono::Duration::days(365),
         cert_pem: root.cert_pem.clone(),

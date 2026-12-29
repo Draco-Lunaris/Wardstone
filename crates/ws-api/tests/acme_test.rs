@@ -65,7 +65,7 @@ use ws_api::routes::acme::{ChallengeFetch, TxtResolver};
 use ws_api::{AcmeConfig, ApiConfig, AppState, AuthRateLimit, VerificationDeps};
 use ws_auth::jwt::JwtKeys;
 use ws_ca::ca::{create_root, CaLifetime, CaSpec};
-use ws_ca::KeyType;
+use ws_ca::KeyAlg;
 use ws_core::db::connect;
 use ws_core::models::acme::{
     AcmeAccountStatus, AcmeAuthorizationModel, AcmeAuthorizationStatus, AcmeChallengeModel,
@@ -4294,7 +4294,7 @@ async fn seed_root_ca(fixture: &Fixture) -> String {
         &CaSpec {
             name: "acme-test-root".to_owned(),
             subject: "Wardstone ACME Test Root".to_owned(),
-            key_type: KeyType::Ed25519,
+            key_type: KeyAlg::Ed25519,
             lifetime: CaLifetime::Root,
         },
         &mut keystore,
@@ -4310,7 +4310,7 @@ async fn seed_root_ca(fixture: &Fixture) -> String {
                 subject: "CN=Wardstone ACME Test Root".to_owned(),
                 is_root: true,
                 parent_id: None,
-                key_type: KeyType::Ed25519,
+                key_type: KeyAlg::Ed25519,
                 not_before: chrono::Utc::now(),
                 not_after: chrono::Utc::now() + chrono::Duration::days(3650),
                 cert_pem: created.cert_pem.clone(),

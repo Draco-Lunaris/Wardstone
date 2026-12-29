@@ -58,10 +58,9 @@ use chrono::{Duration, Utc};
 use sqlx::pool::PoolConnection;
 use sqlx::PgPool;
 use tokio::sync::Mutex;
-use ws_ca::ca::{create_root, create_sub_ca, CaLifetime, CaSpec, KeyType};
+use ws_ca::ca::{create_root, create_sub_ca, CaLifetime, CaSpec, KeyAlg};
 use ws_ca::issue::{sign_leaf_with, ExtKeyUsagePurpose, KeyUsagePurpose, LeafSpec, SanEntry};
 use ws_ca::keystore::KeyStore;
-use ws_ca::leafkey::LeafKeyType;
 use ws_ca::serial::allocate_serial;
 use ws_core::db::connect;
 use ws_core::models::audit::{ActorType, AuditEntry, AuthMethod};
@@ -188,7 +187,7 @@ fn root_spec() -> CaSpec {
     CaSpec {
         name: ROOT_CA_NAME.to_owned(),
         subject: "Wardstone Smoke Test Root".to_owned(),
-        key_type: KeyType::Ed25519,
+        key_type: KeyAlg::Ed25519,
         lifetime: CaLifetime::Root,
     }
 }
@@ -198,7 +197,7 @@ fn sub_spec() -> CaSpec {
     CaSpec {
         name: SUB_CA_NAME.to_owned(),
         subject: "Wardstone Smoke Test Issuing CA".to_owned(),
-        key_type: KeyType::Ed25519,
+        key_type: KeyAlg::Ed25519,
         lifetime: CaLifetime::SubCa,
     }
 }
@@ -454,7 +453,7 @@ async fn test_end_to_end_ca_forest() {
         subject: "CN=Wardstone Smoke Test Root".to_owned(),
         is_root: true,
         parent_id: None,
-        key_type: KeyType::Ed25519,
+        key_type: KeyAlg::Ed25519,
         not_before: Utc::now() - Duration::days(1),
         not_after: Utc::now() + Duration::days(3650),
         cert_pem: root.cert_pem.clone(),
@@ -471,7 +470,7 @@ async fn test_end_to_end_ca_forest() {
         subject: "CN=Wardstone Smoke Test Issuing CA".to_owned(),
         is_root: false,
         parent_id: Some(root.key_pair_id),
-        key_type: KeyType::Ed25519,
+        key_type: KeyAlg::Ed25519,
         not_before: Utc::now() - Duration::days(1),
         not_after: Utc::now() + Duration::days(1825),
         cert_pem: sub.cert_pem.clone(),
@@ -538,7 +537,7 @@ async fn test_end_to_end_ca_forest() {
             sans: vec![SanEntry::Dns(LEAF_SAN.to_owned())],
             key_usages: vec![KeyUsagePurpose::DigitalSignature],
             ekus: vec![ExtKeyUsagePurpose::ServerAuth],
-            key_type: LeafKeyType::EcdsaP256,
+            key_type: KeyAlg::EcdsaP256,
             lifetime: Duration::days(30),
             subject_cn: None,
             serial,

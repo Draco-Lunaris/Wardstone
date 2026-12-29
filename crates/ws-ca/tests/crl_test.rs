@@ -32,7 +32,7 @@ use x509_parser::prelude::FromDer;
 use x509_parser::revocation_list::CertificateRevocationList;
 use x509_parser::x509::X509Version;
 
-use ws_ca::ca::{create_root, CaLifetime, CaSpec, KeyType};
+use ws_ca::ca::{create_root, CaLifetime, CaSpec, KeyAlg};
 use ws_ca::crl::{build_crl, CrlReason, CrlSpec, RevocationEntry};
 use ws_ca::keystore::KeyStore;
 
@@ -77,7 +77,7 @@ fn root_spec() -> CaSpec {
     CaSpec {
         name: "crl-test-root".to_owned(),
         subject: "Wardstone Test CRL Root".to_owned(),
-        key_type: KeyType::Ed25519,
+        key_type: KeyAlg::Ed25519,
         lifetime: CaLifetime::Root,
     }
 }
@@ -428,7 +428,7 @@ fn test_crl_from_ecdsa_root_verifies() {
         &CaSpec {
             name: "crl-ecdsa-root".to_owned(),
             subject: "Wardstone Test CRL Root ECDSA".to_owned(),
-            key_type: KeyType::EcdsaP256,
+            key_type: KeyAlg::EcdsaP256,
             lifetime: CaLifetime::Root,
         },
         &mut ks,

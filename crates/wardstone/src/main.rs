@@ -34,7 +34,7 @@ use std::path::PathBuf;
 
 use tracing_subscriber::EnvFilter;
 use ws_ca::error::CaError;
-use ws_ca::leafkey::LeafKeyType;
+use ws_core::algorithms::KeyAlg;
 use ws_core::error::CoreError;
 use ws_core::models::certificate::{CertStatus, CertificateModel};
 use ws_secmem::SecretBuf;
@@ -618,10 +618,7 @@ async fn run_ui_sealed(cfg: BootConfig, db_mode: ws_core::db::DbMode) -> Result<
     // copy), and the ONE resolver serves the sealed certificate now and
     // the CA-issued leaf after the unlock: the swap IS the reload.
     let resolver = std::sync::Arc::new(SwapResolver::new());
-    resolver.swap_pem(
-        &sealed_pem,
-        ArenaKey::new(sealed_key, LeafKeyType::EcdsaP256),
-    )?;
+    resolver.swap_pem(&sealed_pem, ArenaKey::new(sealed_key, KeyAlg::EcdsaP256))?;
     let reload_handle = resolver.clone();
 
     // The torn-state exit channel: a build that resolves the tenant and
@@ -894,7 +891,7 @@ fn unlocked_web_build(
                         // The row's key_type names the algorithm the key
                         // was minted as; the resolver's signer rebuilds
                         // exactly that backend for every signature.
-                        let kind = LeafKeyType::from_str(&leaf_row.key_type).ok_or_else(|| {
+                        let kind = KeyAlg::from_id(&leaf_row.key_type).ok_or_else(|| {
                             err(format!(
                                 "the serving leaf row pins an unusable key type {:?}",
                                 leaf_row.key_type
@@ -1012,7 +1009,7 @@ async fn run_ui(cfg: BootConfig) -> Result<(), BootError> {
     // place (the resume contract — the swap IS the reload).
     let (cert_pem, key_der, fingerprint) = ws_web::setup::tls::first_run_certificate(&hostname)?;
     let resolver = std::sync::Arc::new(SwapResolver::new());
-    resolver.swap_pem(&cert_pem, ArenaKey::new(key_der, LeafKeyType::EcdsaP256))?;
+    resolver.swap_pem(&cert_pem, ArenaKey::new(key_der, KeyAlg::EcdsaP256))?;
     tracing::info!(
         hostname = %hostname,
         fingerprint = %fingerprint,

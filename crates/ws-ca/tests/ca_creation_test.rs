@@ -10,11 +10,10 @@ use std::fs;
 
 use chrono::Duration;
 use sha2::{Digest, Sha256};
-use ws_ca::ca::{create_root, create_sub_ca, CaLifetime, CaSpec, KeyType};
+use ws_ca::ca::{create_root, create_sub_ca, CaLifetime, CaSpec, KeyAlg};
 use ws_ca::error::CaError;
 use ws_ca::issue::{ExtKeyUsagePurpose, KeyUsagePurpose};
 use ws_ca::keystore::KeyStore;
-use ws_ca::leafkey::LeafKeyType;
 use x509_parser::certificate::X509Certificate;
 use x509_parser::extensions::ParsedExtension;
 use x509_parser::pem::parse_x509_pem;
@@ -106,7 +105,7 @@ fn test_create_root_ed25519_roundtrip() {
     let spec = CaSpec {
         name: "root".to_owned(),
         subject: "Wardstone Test Root".to_owned(),
-        key_type: KeyType::Ed25519,
+        key_type: KeyAlg::Ed25519,
         lifetime: CaLifetime::Root,
     };
     let created = create_root(&spec, &mut ks).unwrap();
@@ -175,7 +174,7 @@ fn test_create_sub_ca_signed_by_root() {
     let root_spec = CaSpec {
         name: "root".to_owned(),
         subject: "Wardstone Test Root".to_owned(),
-        key_type: KeyType::Ed25519,
+        key_type: KeyAlg::Ed25519,
         lifetime: CaLifetime::Root,
     };
     let root = create_root(&root_spec, &mut ks).unwrap();
@@ -187,7 +186,7 @@ fn test_create_sub_ca_signed_by_root() {
     let sub_spec = CaSpec {
         name: "issuing".to_owned(),
         subject: "Wardstone Issuing CA".to_owned(),
-        key_type: KeyType::Ed25519,
+        key_type: KeyAlg::Ed25519,
         lifetime: CaLifetime::SubCa,
     };
     let sub = create_sub_ca(&root.cert_pem, &root.key_pair_id, &sub_spec, &mut ks).unwrap();
@@ -241,7 +240,7 @@ fn test_create_root_rsa2048() {
     let spec = CaSpec {
         name: "root".to_owned(),
         subject: "Wardstone RSA Root".to_owned(),
-        key_type: KeyType::Rsa2048,
+        key_type: KeyAlg::Rsa2048,
         lifetime: CaLifetime::Root,
     };
     let created = create_root(&spec, &mut ks).unwrap();
@@ -295,7 +294,7 @@ fn sub_spec() -> CaSpec {
     CaSpec {
         name: "issuing".to_owned(),
         subject: "Wardstone Issuing CA".to_owned(),
-        key_type: KeyType::Ed25519,
+        key_type: KeyAlg::Ed25519,
         lifetime: CaLifetime::SubCa,
     }
 }
@@ -305,7 +304,7 @@ fn root_spec() -> CaSpec {
     CaSpec {
         name: "root".to_owned(),
         subject: "Wardstone Test Root".to_owned(),
-        key_type: KeyType::Ed25519,
+        key_type: KeyAlg::Ed25519,
         lifetime: CaLifetime::Root,
     }
 }
@@ -338,7 +337,7 @@ fn end_entity_cert(ks: &mut KeyStore) -> (String, Vec<u8>) {
             sans: vec![SanEntry::Dns("not-a-ca.example".to_owned())],
             key_usages: vec![KeyUsagePurpose::DigitalSignature],
             ekus: vec![ExtKeyUsagePurpose::ServerAuth],
-            key_type: LeafKeyType::EcdsaP256,
+            key_type: KeyAlg::EcdsaP256,
             lifetime: Duration::days(30),
             subject_cn: None,
             serial: 0x1234,
@@ -471,7 +470,7 @@ fn test_create_sub_ca_validity_is_clamped_to_parent_not_after() {
     let short_lived_root_spec = CaSpec {
         name: "short-lived-root".to_owned(),
         subject: "Wardstone Short Lived Root".to_owned(),
-        key_type: KeyType::Ed25519,
+        key_type: KeyAlg::Ed25519,
         lifetime: CaLifetime::Leaf,
     };
     let root = create_root(&short_lived_root_spec, &mut ks).unwrap();
@@ -587,7 +586,7 @@ fn test_issuer_without_key_cert_sign_is_refused() {
             sans: vec![],
             key_usages: vec![KeyUsagePurpose::DigitalSignature],
             ekus: vec![ExtKeyUsagePurpose::ServerAuth],
-            key_type: LeafKeyType::EcdsaP256,
+            key_type: KeyAlg::EcdsaP256,
             lifetime: Duration::days(30),
             subject_cn: None,
             serial: 0x2468,
@@ -614,7 +613,7 @@ fn test_create_root_ecdsa_p256() {
     let spec = CaSpec {
         name: "root".to_owned(),
         subject: "Wardstone Test Root ECDSA".to_owned(),
-        key_type: KeyType::EcdsaP256,
+        key_type: KeyAlg::EcdsaP256,
         lifetime: CaLifetime::Root,
     };
     let created = create_root(&spec, &mut ks).unwrap();

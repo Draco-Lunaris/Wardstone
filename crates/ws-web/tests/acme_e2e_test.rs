@@ -70,7 +70,7 @@ use ws_api::{AcmeConfig, ApiConfig, AppState, VerificationDeps};
 use ws_auth::jwt::JwtKeys;
 use ws_ca::ca::{create_root, CaLifetime, CaSpec};
 use ws_ca::keystore::KeyStore;
-use ws_ca::KeyType;
+use ws_ca::KeyAlg;
 use ws_core::db::{connect, DbMode};
 use ws_core::models::acme::{
     AcmeAuthorizationStatus, AcmeChallengeStatus, AcmeChallengeType, AcmeOrderStatus,
@@ -900,7 +900,7 @@ async fn seed_root_ca(env: &Env) -> String {
         &CaSpec {
             name: "e2e-test-root".to_owned(),
             subject: "Wardstone ACME E2E Root".to_owned(),
-            key_type: KeyType::Ed25519,
+            key_type: KeyAlg::Ed25519,
             lifetime: CaLifetime::Root,
         },
         &mut keystore,
@@ -916,7 +916,7 @@ async fn seed_root_ca(env: &Env) -> String {
                 subject: "CN=Wardstone ACME E2E Root".to_owned(),
                 is_root: true,
                 parent_id: None,
-                key_type: KeyType::Ed25519,
+                key_type: KeyAlg::Ed25519,
                 not_before: chrono::Utc::now(),
                 not_after: chrono::Utc::now() + chrono::Duration::days(3650),
                 cert_pem: created.cert_pem.clone(),

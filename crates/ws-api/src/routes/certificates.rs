@@ -49,8 +49,9 @@ use uuid::Uuid;
 
 use ws_ca::issue::{sign_leaf_with, ExtKeyUsagePurpose, IssuedLeaf, LeafSpec, SanEntry};
 use ws_ca::keystore::KeyStore;
-use ws_ca::leafkey::{generate_leaf_key, LeafKeyType};
+use ws_ca::leafkey::generate_leaf_key;
 use ws_ca::serial::allocate_serial;
+use ws_core::algorithms::KeyAlg;
 use ws_core::error::CoreError;
 use ws_core::models::ca::CaModel;
 use ws_core::models::certificate::{
@@ -531,8 +532,8 @@ async fn spawn_signing(
 
 /// The profile's pinned leaf key type; an unknown stored value is data-
 /// level damage (the profile revision's `key_type` column) — 500.
-fn leaf_key_type(stored: &str) -> Result<LeafKeyType, ApiError> {
-    LeafKeyType::from_str(stored).ok_or_else(|| {
+fn leaf_key_type(stored: &str) -> Result<KeyAlg, ApiError> {
+    KeyAlg::from_id(stored).ok_or_else(|| {
         ApiError::Internal(format!("profile pins an unusable leaf key type {stored:?}"))
     })
 }

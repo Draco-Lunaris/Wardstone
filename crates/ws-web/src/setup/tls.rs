@@ -9,7 +9,8 @@ use rcgen::{
 };
 use sha2::{Digest, Sha256};
 use ws_ca::error::CaError;
-use ws_ca::leafkey::{generate_leaf_key, LeafKeyType};
+use ws_ca::leafkey::generate_leaf_key;
+use ws_core::algorithms::KeyAlg;
 use zeroize::Zeroizing;
 
 /// The placeholder SAN the setup certificate carries when the instance
@@ -32,7 +33,7 @@ pub const PLACEHOLDER_SAN: &str = "wardstone-setup.local";
 /// ([`validity_window`]): the certificate must outlive the operator's
 /// completing the form.
 pub fn first_run_certificate(san: &str) -> Result<(String, ws_secmem::SecretBuf, String), CaError> {
-    let (key_pair, private_key_der) = generate_leaf_key(LeafKeyType::EcdsaP256)?;
+    let (key_pair, private_key_der) = generate_leaf_key(KeyAlg::EcdsaP256)?;
     let private_key_der = Zeroizing::new(private_key_der);
 
     let mut params = rcgen::CertificateParams::default();
@@ -76,7 +77,7 @@ pub fn first_run_certificate(san: &str) -> Result<(String, ws_secmem::SecretBuf,
 /// reservation when the caller drops it). The fingerprint returns for
 /// the unlock page's out-of-band hint.
 pub fn sealed_certificate(san: &str) -> Result<(String, ws_secmem::SecretBuf, String), CaError> {
-    let (key_pair, private_key_der) = generate_leaf_key(LeafKeyType::EcdsaP256)?;
+    let (key_pair, private_key_der) = generate_leaf_key(KeyAlg::EcdsaP256)?;
     let private_key_der = Zeroizing::new(private_key_der);
 
     let mut params = rcgen::CertificateParams::default();

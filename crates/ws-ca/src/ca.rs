@@ -5,7 +5,7 @@
 //! mints an intermediate signed by an existing parent CA. Both generate a
 //! fresh private key for the new CA (ECDSA P-256, Ed25519, RSA-2048, or
 //! RSA-3072 per
-//! [`KeyType`]), build the certificate per the pinned Wardstone CA
+//! [`KeyAlg`]), build the certificate per the pinned Wardstone CA
 //! profile, store the private key in the [`KeyStore`] envelope format
 //! under a fresh UUID, and return the PEM certificate plus the PKCS#8 DER
 //! private key (zeroized on drop).
@@ -61,7 +61,7 @@ use rand::{rngs::SysRng, TryRng};
 use rcgen::{
     date_time_ymd, BasicConstraints, Certificate, CertificateParams, DistinguishedName, DnType,
     IsCa, Issuer, KeyPair, KeyUsagePurpose, PublicKeyData, SerialNumber, SignatureAlgorithm,
-    SigningKey, PKCS_ECDSA_P256_SHA256, PKCS_ED25519,
+    SigningKey, PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384, PKCS_ED25519,
 };
 use rsa::pkcs8::EncodePrivateKey;
 use rsa::rand_core::{self, CryptoRng, RngCore};
@@ -72,7 +72,7 @@ use x509_parser::pem::parse_x509_pem;
 use x509_parser::x509::SubjectPublicKeyInfo;
 use zeroize::{Zeroize, Zeroizing};
 
-pub use ws_core::models::ca::KeyType;
+pub use ws_core::algorithms::KeyAlg;
 
 use crate::error::CaError;
 use crate::keystore::KeyStore;
@@ -86,7 +86,7 @@ pub struct CaSpec {
     /// Subject common name written into the certificate.
     pub subject: String,
     /// Key algorithm for the generated private key.
-    pub key_type: KeyType,
+    pub key_type: KeyAlg,
     /// Lifetime class (root / sub-CA / leaf) selecting the validity span.
     pub lifetime: CaLifetime,
 }
@@ -439,12 +439,14 @@ fn ymd(dt: &chrono::DateTime<Utc>) -> (i32, u8, u8) {
 /// with the pure-Rust `rsa` crate — rcgen's default ring backend can
 /// parse and sign RSA but cannot generate it — exported as PKCS#8 DER and
 /// imported back into rcgen, which detects the algorithm from the DER.
-fn generate_key_pair(key_type: KeyType) -> Result<KeyPair, CaError> {
+fn generate_key_pair(key_type: KeyAlg) -> Result<KeyPair, CaError> {
     match key_type {
-        KeyType::Ed25519 => Ok(KeyPair::generate_for(&PKCS_ED25519)?),
-        KeyType::Rsa2048 => Ok(generate_rsa(2048)?.0),
-        KeyType::Rsa3072 => Ok(generate_rsa(3072)?.0),
-        KeyType::EcdsaP256 => Ok(KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?),
+        KeyAlg::Ed25519 => Ok(KeyPair::generate_for(&PKCS_ED25519)?),
+        KeyAlg::Rsa2048 => Ok(generate_rsa(2048)?.0),
+        KeyAlg::Rsa3072 => Ok(generate_rsa(3072)?.0),
+        KeyAlg::Rsa4096 => Ok(generate_rsa(4096)?.0),
+        KeyAlg::EcdsaP256 => Ok(KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?),
+        KeyAlg::EcdsaP384 => Ok(KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384)?),
     }
 }
 

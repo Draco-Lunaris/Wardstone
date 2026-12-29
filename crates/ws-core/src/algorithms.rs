@@ -11,6 +11,9 @@
 //! Ids are the existing leaf spellings and double as the serde names and
 //! the text stored in `cas.key_type` / `profile_revisions.key_type`.
 
+use std::fmt;
+use std::str::FromStr;
+
 use serde::{Deserialize, Serialize};
 
 /// A key algorithm Wardstone can generate, pin in a profile and issue for.
@@ -211,6 +214,33 @@ impl KeyAlg {
     }
 }
 
+/// Error from parsing an id that is not in the registry; carries the
+/// offending text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownKeyAlg(pub String);
+
+impl fmt::Display for UnknownKeyAlg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "unknown key algorithm: {:?}", self.0)
+    }
+}
+
+impl std::error::Error for UnknownKeyAlg {}
+
+impl fmt::Display for KeyAlg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for KeyAlg {
+    type Err = UnknownKeyAlg;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        KeyAlg::from_id(s).ok_or_else(|| UnknownKeyAlg(s.to_string()))
+    }
+}
+
 /// A signature algorithm row, looked up by OID. Covers algorithms that may
 /// appear on a CSR as well as the ones Wardstone signs with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -358,6 +388,17 @@ mod tests {
             Status::Acceptable
         );
         assert!(signature_by_oid("1.2.3.4").is_none());
+    }
+
+    #[test]
+    fn display_and_from_str_use_the_registry_id() {
+        for k in KeyAlg::ALL {
+            assert_eq!(k.to_string(), k.as_str());
+            assert_eq!(k.as_str().parse::<KeyAlg>().unwrap(), *k);
+        }
+        let err = "dilithium".parse::<KeyAlg>().unwrap_err();
+        assert_eq!(err, UnknownKeyAlg("dilithium".to_string()));
+        assert!(err.to_string().contains("dilithium"));
     }
 
     #[test]

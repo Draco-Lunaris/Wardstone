@@ -4,8 +4,9 @@ use chrono::{DateTime, Utc};
 use sqlx::PgExecutor;
 use uuid::Uuid;
 
+use crate::algorithms::KeyAlg;
 use crate::error::CoreError;
-use crate::models::ca::{CaModel, KeyType};
+use crate::models::ca::CaModel;
 use crate::repo::tenant_repo::map_unique;
 
 /// How many CAs a leaf-to-root walk may visit: the depth bound that also
@@ -25,7 +26,7 @@ const MAX_CHAIN_DEPTH: usize = 8;
 pub struct CaRepo;
 
 /// Inline row shape for `sqlx::query_as` (house style: hand-mapped to the
-/// model). `key_type` is the raw text column, decoded via `KeyType::from_str`.
+/// model). `key_type` is the raw text column, decoded via `KeyAlg::from_str`.
 #[derive(sqlx::FromRow)]
 struct CaRow {
     id: Uuid,
@@ -214,12 +215,12 @@ impl CaRepo {
 
 impl CaRow {
     /// Decode a row into the domain model, mapping the `key_type` text through
-    /// `KeyType::from_str`; an unknown stored value is a [`CoreError::Config`]
+    /// `KeyAlg::from_str`; an unknown stored value is a [`CoreError::Config`]
     /// (data-level corruption, not a per-request failure).
     fn try_into_model(self) -> Result<CaModel, CoreError> {
         let key_type = self
             .key_type
-            .parse::<KeyType>()
+            .parse::<KeyAlg>()
             .map_err(|err| CoreError::Config(format!("invalid key_type in row: {err}")))?;
         Ok(CaModel {
             id: self.id,

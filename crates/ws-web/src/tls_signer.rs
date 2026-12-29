@@ -62,7 +62,7 @@ use rustls::pki_types::CertificateDer;
 use rustls::sign::{CertifiedKey, Signer, SigningKey};
 use rustls::{SignatureAlgorithm, SignatureScheme};
 use ws_ca::error::CaError;
-use ws_ca::leafkey::LeafKeyType;
+use ws_core::algorithms::KeyAlg;
 use ws_secmem::SecretBuf;
 
 /// The serving leaf's private key in arena custody: the PKCS#8 DER
@@ -78,7 +78,7 @@ pub struct ArenaKey {
     der: SecretBuf,
     /// The algorithm the leaf's key was minted as — selects the
     /// RustCrypto backend every signature constructs from the mirror.
-    kind: LeafKeyType,
+    kind: KeyAlg,
 }
 
 impl ArenaKey {
@@ -86,7 +86,7 @@ impl ArenaKey {
     /// the algorithm pin rides beside it. The caller's reservation is
     /// consumed, not copied — `ArenaKey` is the single custody of the
     /// serving key.
-    pub fn new(der: SecretBuf, kind: LeafKeyType) -> Self {
+    pub fn new(der: SecretBuf, kind: KeyAlg) -> Self {
         ArenaKey { der, kind }
     }
 }
@@ -136,9 +136,9 @@ impl SigningKey for ArenaKey {
 
     fn algorithm(&self) -> SignatureAlgorithm {
         match self.kind {
-            LeafKeyType::Rsa2048 | LeafKeyType::Rsa3072 => SignatureAlgorithm::RSA,
-            LeafKeyType::EcdsaP256 | LeafKeyType::EcdsaP384 => SignatureAlgorithm::ECDSA,
-            LeafKeyType::Ed25519 => SignatureAlgorithm::ED25519,
+            KeyAlg::Rsa2048 | KeyAlg::Rsa3072 | KeyAlg::Rsa4096 => SignatureAlgorithm::RSA,
+            KeyAlg::EcdsaP256 | KeyAlg::EcdsaP384 => SignatureAlgorithm::ECDSA,
+            KeyAlg::Ed25519 => SignatureAlgorithm::ED25519,
         }
     }
 }
@@ -148,9 +148,9 @@ impl SigningKey for ArenaKey {
 /// [`ArenaKey::choose_scheme`]), so this order only breaks ties among
 /// equally-preferred client offers — which never happens: the client
 /// list is a set.
-fn supported_schemes(kind: LeafKeyType) -> &'static [SignatureScheme] {
+fn supported_schemes(kind: KeyAlg) -> &'static [SignatureScheme] {
     match kind {
-        LeafKeyType::Rsa2048 | LeafKeyType::Rsa3072 => &[
+        KeyAlg::Rsa2048 | KeyAlg::Rsa3072 | KeyAlg::Rsa4096 => &[
             SignatureScheme::RSA_PSS_SHA256,
             SignatureScheme::RSA_PSS_SHA384,
             SignatureScheme::RSA_PSS_SHA512,
@@ -158,9 +158,9 @@ fn supported_schemes(kind: LeafKeyType) -> &'static [SignatureScheme] {
             SignatureScheme::RSA_PKCS1_SHA384,
             SignatureScheme::RSA_PKCS1_SHA512,
         ],
-        LeafKeyType::EcdsaP256 => &[SignatureScheme::ECDSA_NISTP256_SHA256],
-        LeafKeyType::EcdsaP384 => &[SignatureScheme::ECDSA_NISTP384_SHA384],
-        LeafKeyType::Ed25519 => &[SignatureScheme::ED25519],
+        KeyAlg::EcdsaP256 => &[SignatureScheme::ECDSA_NISTP256_SHA256],
+        KeyAlg::EcdsaP384 => &[SignatureScheme::ECDSA_NISTP384_SHA384],
+        KeyAlg::Ed25519 => &[SignatureScheme::ED25519],
     }
 }
 
@@ -177,7 +177,7 @@ struct ArenaSigner {
     /// [`CertifiedKey`]).
     der: SecretBuf,
     /// The leaf's algorithm pin.
-    kind: LeafKeyType,
+    kind: KeyAlg,
     /// The scheme the negotiation chose.
     scheme: SignatureScheme,
 }
@@ -199,10 +199,10 @@ impl Signer for ArenaSigner {
 
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
         match self.kind {
-            LeafKeyType::EcdsaP256 => sign_ecdsa_p256(&self.der, message),
-            LeafKeyType::EcdsaP384 => sign_ecdsa_p384(&self.der, message),
-            LeafKeyType::Ed25519 => sign_ed25519(&self.der, message),
-            LeafKeyType::Rsa2048 | LeafKeyType::Rsa3072 => {
+            KeyAlg::EcdsaP256 => sign_ecdsa_p256(&self.der, message),
+            KeyAlg::EcdsaP384 => sign_ecdsa_p384(&self.der, message),
+            KeyAlg::Ed25519 => sign_ed25519(&self.der, message),
+            KeyAlg::Rsa2048 | KeyAlg::Rsa3072 | KeyAlg::Rsa4096 => {
                 sign_rsa(&self.der, self.scheme, message)
             }
         }
@@ -454,12 +454,12 @@ mod tests {
     /// generation every serving leaf uses).
     fn p256_key() -> ArenaKey {
         let (_key_pair, der) =
-            ws_ca::leafkey::generate_leaf_key(LeafKeyType::EcdsaP256).expect("the leaf key mints");
+            ws_ca::leafkey::generate_leaf_key(KeyAlg::EcdsaP256).expect("the leaf key mints");
         let buf = ws_secmem::global()
             .expect("the protected pool initializes")
             .alloc_copy(&der)
             .expect("the arena holds the key");
-        ArenaKey::new(buf, LeafKeyType::EcdsaP256)
+        ArenaKey::new(buf, KeyAlg::EcdsaP256)
     }
 
     /// `choose_scheme` walks the CLIENT's offered list: the first offered
@@ -502,7 +502,7 @@ mod tests {
             .expect("the protected pool initializes")
             .alloc_copy(b"not-a-key-choose_scheme-never-parses")
             .expect("the arena holds the stand-in");
-        let rsa = ArenaKey::new(stand_in, LeafKeyType::Rsa2048);
+        let rsa = ArenaKey::new(stand_in, KeyAlg::Rsa2048);
         assert_eq!(
             rsa.choose_scheme(&[SignatureScheme::RSA_PSS_SHA512])
                 .expect("the PSS arm serves")
@@ -521,12 +521,12 @@ mod tests {
         );
 
         let (_key_pair, der) =
-            ws_ca::leafkey::generate_leaf_key(LeafKeyType::Ed25519).expect("the leaf key mints");
+            ws_ca::leafkey::generate_leaf_key(KeyAlg::Ed25519).expect("the leaf key mints");
         let buf = ws_secmem::global()
             .expect("the protected pool initializes")
             .alloc_copy(&der)
             .expect("the arena holds the key");
-        let ed = ArenaKey::new(buf, LeafKeyType::Ed25519);
+        let ed = ArenaKey::new(buf, KeyAlg::Ed25519);
         assert_eq!(
             ed.choose_scheme(&[
                 SignatureScheme::RSA_PKCS1_SHA256,

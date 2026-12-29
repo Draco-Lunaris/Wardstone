@@ -605,7 +605,7 @@ async fn setup_submit_creates_tenant_root_ca_admin_profiles_and_the_server_leaf(
         "the root's subject is the default domain the operator chose"
     );
     assert_eq!(
-        ca_key_type, "ecdsa_p256",
+        ca_key_type, "ecdsa-p256",
         "the setup root must be the browser-universal ECDSA P-256 default \
          (an Ed25519 root cannot be trusted by Chromium-family browsers)"
     );
@@ -712,7 +712,7 @@ async fn setup_submit_creates_tenant_root_ca_admin_profiles_and_the_server_leaf(
     let ca_created: Value =
         serde_json::from_str(&ca_created_details).expect("the ca_created audit details are JSON");
     assert_eq!(
-        ca_created["key_type"], "ecdsa_p256",
+        ca_created["key_type"], "ecdsa-p256",
         "the bootstrap audit row records the ECDSA P-256 root key type"
     );
     assert!(
