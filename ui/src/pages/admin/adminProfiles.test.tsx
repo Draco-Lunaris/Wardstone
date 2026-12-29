@@ -35,6 +35,7 @@ const WEB_SERVER_DETAIL = {
     profile_id: WEB_SERVER.id,
     revision: 1,
     name: "web-server",
+    issuing_ca_id: "55555555-5555-4555-8555-000000000005",
     key_type: "rsa2048",
     key_usages: ["digital_signature", "key_encipherment"],
     eku: ["server_auth"],
@@ -45,6 +46,11 @@ const WEB_SERVER_DETAIL = {
     created_at: "2026-01-01T00:00:00Z",
   },
 };
+
+const CAS = [
+  { id: "55555555-5555-4555-8555-000000000005", name: "Root A", subject: "CN=Root A" },
+  { id: "66666666-6666-4666-8666-000000000006", name: "Root B", subject: "CN=Root B" },
+];
 
 function jsonResponse(status: number, body: unknown) {
   return new Response(JSON.stringify(body), {
@@ -114,6 +120,7 @@ describe("AdminProfiles", () => {
 
   it("creates a profile through the builder's body and refreshes the list", async () => {
     const { bodies } = stubRoutes([
+      ["GET /api/v1/cas", jsonResponse(200, CAS)],
       ["GET /api/v1/profiles", jsonResponse(200, [WEB_SERVER])],
       ["GET /api/v1/profiles", jsonResponse(200, [WEB_SERVER])],
       ["POST /api/v1/profiles", jsonResponse(201, { ...WEB_SERVER, name: "client-certs" })],
@@ -124,6 +131,9 @@ describe("AdminProfiles", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "New profile" }));
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "client-certs" } });
+    fireEvent.change(await screen.findByLabelText("Issuing CA"), {
+      target: { value: CAS[1].id },
+    });
     fireEvent.change(screen.getByLabelText("Lifetime (days)"), { target: { value: "90" } });
     fireEvent.click(screen.getByRole("button", { name: "Create profile" }));
 
@@ -132,6 +142,7 @@ describe("AdminProfiles", () => {
     expect(posted).toBeTruthy();
     expect(JSON.parse(posted!)).toEqual({
       name: "client-certs",
+      issuing_ca_id: CAS[1].id,
       key_type: "ecdsa-p256",
       key_usages: ["digital_signature", "key_encipherment"],
       eku: ["server_auth"],
@@ -142,6 +153,7 @@ describe("AdminProfiles", () => {
 
   it("locks the name while editing and PUTs a name-less revision body", async () => {
     const { bodies } = stubRoutes([
+      ["GET /api/v1/cas", jsonResponse(200, CAS)],
       ["GET /api/v1/profiles", jsonResponse(200, [WEB_SERVER])],
       [`GET /api/v1/profiles/${WEB_SERVER.id}`, jsonResponse(200, WEB_SERVER_DETAIL)],
       [
@@ -173,6 +185,7 @@ describe("AdminProfiles", () => {
     expect("name" in parsed).toBe(false); // The update keeps the profile's name.
     expect(parsed.description).toBe("Updated wording"); // …and persists its description now.
     expect(parsed.lifetime_days).toBe(180);
+    expect(parsed.issuing_ca_id).toBe(CAS[0].id); // The revision's lane rides back unchanged.
     expect(parsed.key_usages).toEqual(["digital_signature", "key_encipherment"]);
   });
 

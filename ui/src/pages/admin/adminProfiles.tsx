@@ -15,7 +15,14 @@ import { useEffect, useState, type FormEvent } from "react";
 
 import { ApiError } from "../../lib/api";
 import { useAuthState } from "../../lib/auth";
-import { fetchProfile, fetchProfiles, hasCapability, type Profile } from "../../lib/certs";
+import {
+  fetchCas,
+  fetchProfile,
+  fetchProfiles,
+  hasCapability,
+  type Ca,
+  type Profile,
+} from "../../lib/certs";
 import {
   PROFILE_EKUS,
   PROFILE_KEY_TYPES,
@@ -32,6 +39,7 @@ import {
 interface ProfileDraft {
   name: string;
   description: string;
+  issuing_ca_id: string;
   key_type: string;
   key_usages: string[];
   eku: string[];
@@ -42,6 +50,7 @@ interface ProfileDraft {
 const BLANK_DRAFT: ProfileDraft = {
   name: "",
   description: "",
+  issuing_ca_id: "",
   key_type: "ecdsa-p256",
   key_usages: ["digital_signature", "key_encipherment"],
   eku: ["server_auth"],
@@ -83,6 +92,7 @@ export default function AdminProfiles() {
   const canManage = hasCapability(auth.me?.capabilities, "manage_profiles");
 
   const [profiles, setProfiles] = useState<Profile[] | null>(null);
+  const [cas, setCas] = useState<Ca[]>([]);
   const [listError, setListError] = useState<ApiError | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draft, setDraft] = useState<ProfileDraft | null>(null);
@@ -98,6 +108,13 @@ export default function AdminProfiles() {
       return;
     }
     let cancelled = false;
+    // The issuing-CA options; a failed fetch leaves the select empty and
+    // the builder refuses the save with "an issuing CA is required".
+    fetchCas()
+      .then((rows) => {
+        if (!cancelled) setCas(rows);
+      })
+      .catch(() => undefined);
     fetchProfiles()
       .then((rows) => {
         if (!cancelled) setProfiles(rows);
@@ -148,7 +165,8 @@ export default function AdminProfiles() {
     clearMessages();
     setArmedDeleteId(null);
     setEditingId(null);
-    setDraft(BLANK_DRAFT);
+    // Default to the first CA so a single-root install needs no extra click.
+    setDraft({ ...BLANK_DRAFT, issuing_ca_id: cas[0]?.id ?? "" });
   };
 
   const startEdit = (profile: Profile) => {
@@ -162,6 +180,7 @@ export default function AdminProfiles() {
         setDraft({
           name: detail.name,
           description: detail.description ?? "",
+          issuing_ca_id: revision?.issuing_ca_id ?? "",
           key_type: revision?.key_type ?? "ecdsa-p256",
           key_usages: revision?.key_usages ?? [],
           eku: revision?.eku ?? [],
@@ -186,6 +205,7 @@ export default function AdminProfiles() {
       {
         name: draft.name,
         description: draft.description,
+        issuing_ca_id: draft.issuing_ca_id,
         key_type: draft.key_type,
         key_usages: draft.key_usages,
         eku: draft.eku,
@@ -353,6 +373,22 @@ export default function AdminProfiles() {
               value={draft.description}
               onChange={(event) => setDraft({ ...draft, description: event.target.value })}
             />
+
+            <label htmlFor="profile-issuing-ca">Issuing CA</label>
+            <select
+              id="profile-issuing-ca"
+              value={draft.issuing_ca_id}
+              onChange={(event) => setDraft({ ...draft, issuing_ca_id: event.target.value })}
+            >
+              <option value="" disabled>
+                Select a CA…
+              </option>
+              {cas.map((ca) => (
+                <option key={ca.id} value={ca.id}>
+                  {ca.name}
+                </option>
+              ))}
+            </select>
 
             <label htmlFor="profile-key-type">Key type</label>
             <select

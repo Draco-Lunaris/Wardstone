@@ -12,6 +12,7 @@ import {
   buildOidcPayload,
   buildOidcTestOverride,
   buildProfilePayload,
+  PROFILE_KEY_TYPES,
   buildUserPatch,
   isHttpsUrl,
   redirectUriPlaceholder,
@@ -126,6 +127,7 @@ describe("buildOidcTestOverride", () => {
 const PROFILE_BASE: ProfileFormFields = {
   name: " web-server ",
   description: "Server certificates",
+  issuing_ca_id: "ca-1",
   key_type: "ecdsa-p256",
   key_usages: ["digital_signature", "key_encipherment"],
   eku: ["server_auth"],
@@ -156,6 +158,21 @@ describe("buildProfilePayload", () => {
     const { body } = buildProfilePayload({ ...PROFILE_BASE, description: "  " }, true);
     expect("description" in body!).toBe(true);
     expect(body!.description).toBeNull();
+  });
+
+  it("carries the issuing CA on create AND edit bodies (the server requires it)", () => {
+    expect(buildProfilePayload(PROFILE_BASE, false).body!.issuing_ca_id).toBe("ca-1");
+    expect(buildProfilePayload(PROFILE_BASE, true).body!.issuing_ca_id).toBe("ca-1");
+  });
+
+  it("refuses a missing issuing CA", () => {
+    const { body, error } = buildProfilePayload({ ...PROFILE_BASE, issuing_ca_id: "" }, false);
+    expect(body).toBeNull();
+    expect(error).toBe("an issuing CA is required");
+  });
+
+  it("offers rsa4096 as a pinnable key type", () => {
+    expect(PROFILE_KEY_TYPES).toContain("rsa4096");
   });
 
   it("refuses a blank name on create with the server's wording", () => {

@@ -206,9 +206,17 @@ export function testOidcConfig(override: UpsertOidcConfigBody | null): Promise<O
 
 // # Certificate profiles (crates/ws-api/src/routes/profiles.rs)
 
-/** The leaf key types a profile can pin (ws-ca `LeafKeyType`'s wire
- * spellings — the CSR's key must match EXACTLY at issuance). */
-export const PROFILE_KEY_TYPES = ["rsa2048", "rsa3072", "ecdsa-p256", "ecdsa-p384", "ed25519"] as const;
+/** The leaf key types a profile can pin (the registry's wire spellings —
+ * the CSR's key must match EXACTLY at issuance). The server's registry is
+ * the authority: an unknown spelling is refused there. */
+export const PROFILE_KEY_TYPES = [
+  "rsa2048",
+  "rsa3072",
+  "rsa4096",
+  "ecdsa-p256",
+  "ecdsa-p384",
+  "ed25519",
+] as const;
 
 /** The nine RFC 5280 key usages, in the shared vocabulary's snake_case
  * (ws-core `KeyUsagePurpose` — the RFC camelCase aliases are deliberately
@@ -245,6 +253,9 @@ export const PROFILE_EKUS = [
 export interface ProfileUpsertBody {
   name?: string;
   description?: string | null;
+  /** The CA whose lane this profile issues from — required on create AND
+   * update (the profile's certificates are signed by exactly this CA). */
+  issuing_ca_id: string;
   key_type: string;
   key_usages: string[];
   eku: string[];
@@ -257,6 +268,7 @@ export interface ProfileUpsertBody {
 export interface ProfileFormFields {
   name: string;
   description: string;
+  issuing_ca_id: string;
   key_type: string;
   key_usages: string[];
   eku: string[];
@@ -288,7 +300,11 @@ export function buildProfilePayload(fields: ProfileFormFields, editing: boolean)
   if (!Number.isInteger(lifetime) || lifetime < 1) {
     return { body: null, error: "a profile's lifetime must be at least one day" };
   }
+  if (!fields.issuing_ca_id) {
+    return { body: null, error: "an issuing CA is required" };
+  }
   const body: ProfileUpsertBody = {
+    issuing_ca_id: fields.issuing_ca_id,
     key_type: fields.key_type,
     key_usages: fields.key_usages.filter((usage) => usage.length > 0),
     eku: fields.eku.filter((entry) => entry.length > 0),
