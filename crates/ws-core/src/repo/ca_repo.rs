@@ -125,9 +125,7 @@ impl CaRepo {
         .fetch_all(executor)
         .await?;
 
-        rows.into_iter()
-            .map(CaRow::try_into_model)
-            .collect::<Result<Vec<_>, CoreError>>()
+        Ok(decode_listed(rows))
     }
 
     /// CAs whose `parent_id` is the given CA, ordered by name.
@@ -145,9 +143,7 @@ impl CaRepo {
         .fetch_all(executor)
         .await?;
 
-        rows.into_iter()
-            .map(CaRow::try_into_model)
-            .collect::<Result<Vec<_>, CoreError>>()
+        Ok(decode_listed(rows))
     }
 
     /// The chain from the named CA up to its trust anchor, leaf-first: the
@@ -237,4 +233,23 @@ impl CaRow {
             created_at: self.created_at,
         })
     }
+}
+
+/// Decode listed rows, OMITTING (and logging) any whose `key_type` is not in
+/// the registry: one unreadable row — a later build's algorithm after a
+/// rollback — must not take down every list that includes its siblings.
+/// `get` still returns the typed error, so issuing from such a CA is refused.
+fn decode_listed(rows: Vec<CaRow>) -> Vec<CaModel> {
+    rows.into_iter()
+        .filter_map(|row| {
+            let id = row.id;
+            match row.try_into_model() {
+                Ok(model) => Some(model),
+                Err(err) => {
+                    tracing::warn!(ca_id = %id, error = %err, "omitting a CA with an unregistered key type from a list");
+                    None
+                }
+            }
+        })
+        .collect()
 }

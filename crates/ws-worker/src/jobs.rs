@@ -517,13 +517,19 @@ async fn list_all_cas(pool: &PgPool) -> Result<Vec<CaModel>, WorkerError> {
     .fetch_all(pool)
     .await?;
 
-    rows.into_iter()
-        .map(|row| {
-            let key_type = row
-                .key_type
-                .parse::<KeyAlg>()
-                .map_err(|err| WorkerError::Config(format!("invalid CA key type: {err}")))?;
-            Ok(CaModel {
+    // A row whose key type this build does not know is skipped and logged:
+    // it must not stop every other CA's CRL/OCSP publication.
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            let key_type = match row.key_type.parse::<KeyAlg>() {
+                Ok(key_type) => key_type,
+                Err(err) => {
+                    tracing::error!(ca_id = %row.id, error = %err, "skipping a CA with an unregistered key type");
+                    return None;
+                }
+            };
+            Some(CaModel {
                 id: row.id,
                 tenant_id: row.tenant_id,
                 name: row.name,
@@ -538,7 +544,7 @@ async fn list_all_cas(pool: &PgPool) -> Result<Vec<CaModel>, WorkerError> {
                 created_at: row.created_at,
             })
         })
-        .collect()
+        .collect())
 }
 
 /// The number of a CA's revoked certificates that carry no revocation

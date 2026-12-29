@@ -332,7 +332,9 @@ async fn ca_insert_get_list_roundtrip() {
 
 /// A `cas` row whose `key_type` text names no registry algorithm (a hand
 /// edit, or a row from a build that knew more) reads back as a TYPED error
-/// from `get` and `list_by_tenant` — never a panic, never a silent default.
+/// from `get` — never a panic, never a silent default — and is OMITTED from
+/// `list_by_tenant`, so one such row cannot take down every list that
+/// includes its tenant's other CAs.
 #[tokio::test]
 #[ignore = "requires a live Postgres; run with --include-ignored and DATABASE_URL set"]
 async fn a_cas_row_with_an_unknown_key_type_is_a_typed_error() {
@@ -361,6 +363,9 @@ async fn a_cas_row_with_an_unknown_key_type_is_a_typed_error() {
     model.name = "unknown-key-type-ca".to_string();
     let cas = CaRepo::new();
     let inserted = cas.insert(&pool, &model).await;
+    let mut sibling = cert_ca_model(tenant.id);
+    sibling.name = "known-key-type-ca".to_string();
+    let sibling_inserted = cas.insert(&pool, &sibling).await;
     let forced = sqlx::query("UPDATE cas SET key_type = 'rsa-1024-from-the-future' WHERE id = $1")
         .bind(model.id)
         .execute(&pool)
@@ -381,9 +386,15 @@ async fn a_cas_row_with_an_unknown_key_type_is_a_typed_error() {
     release_advisory(&mut advisory, ADVISORY_KEY).await;
 
     inserted.expect("insert the CA row");
+    sibling_inserted.expect("insert the sibling CA row");
     forced.expect("force the unknown key type text");
     assert!(get_ca.is_err(), "get must refuse an unknown key type");
-    assert!(list.is_err(), "list must refuse an unknown key type");
+    let listed: Vec<_> = list
+        .expect("list must survive an unknown key type")
+        .into_iter()
+        .map(|ca| ca.name)
+        .collect();
+    assert_eq!(listed, vec!["known-key-type-ca".to_string()]);
 }
 
 /// Sweep any rows a previously crashed run of the certificate tests may have
