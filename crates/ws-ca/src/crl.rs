@@ -51,33 +51,17 @@
 
 use base64::Engine as _;
 use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
-use der::asn1::{
-    AnyRef, BitString, GeneralizedTime, Null, ObjectIdentifier, OctetString, Uint, UtcTime,
-};
+use der::asn1::{AnyRef, BitString, GeneralizedTime, ObjectIdentifier, OctetString, Uint, UtcTime};
 use der::{Encode, Tag, TagNumber};
-use rcgen::{
-    KeyPair, SignatureAlgorithm, SigningKey, PKCS_ECDSA_P256_SHA256, PKCS_ED25519, PKCS_RSA_SHA256,
-};
+use rcgen::{KeyPair, SigningKey};
 use x509_parser::certificate::X509Certificate;
 use x509_parser::extensions::ParsedExtension;
 use x509_parser::pem::parse_x509_pem;
 
 use crate::ca::{ensure_parent_key_matches_cert, ZeroizingKey};
 use crate::error::CaError;
-
-/// id-Ed25519 (RFC 8410): the signature algorithm Ed25519 CA keys sign a
-/// CRL with, written with absent parameters.
-const OID_SIG_ED25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
-
-/// sha256WithRSAEncryption (RFC 4055): the signature algorithm RSA CA keys
-/// sign a CRL with, written with NULL parameters.
-const OID_SIG_SHA256_RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.11");
-
-/// ecdsa-with-SHA256 (RFC 5758 section 3.2): the signature algorithm
-/// ECDSA P-256 CA keys sign a CRL with, written with absent parameters
-/// (RFC 5758 forbids encoding the curve here — the SPKI already carries
-/// it).
-const OID_SIG_ECDSA_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2");
+use crate::sigalg::algorithm_identifier;
+use ws_core::policy::Purpose;
 
 /// The CRL entry extension `reasonCode` (RFC 5280 section 5.3.1).
 const OID_EXT_REASON_CODE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.21");
@@ -231,7 +215,7 @@ pub fn build_crl(ca_cert_pem: &str, ca_key_der: &[u8], spec: &CrlSpec) -> Result
         ));
     }
 
-    let algorithm = algorithm_identifier(ca_key.algorithm())?;
+    let algorithm = algorithm_identifier(ca_key.algorithm(), Purpose::SignCrl)?;
     let this_update = time_tlv(&issued_at)?;
     let next_update_der = time_tlv(&next_update)?;
     // Version 2: the TBSCertList version is a bare INTEGER 1 (not the
@@ -292,32 +276,6 @@ pub fn build_crl(ca_cert_pem: &str, ca_key_der: &[u8], spec: &CrlSpec) -> Result
         issued_at,
         next_update,
     })
-}
-
-/// The CRL's `AlgorithmIdentifier` (RFC 5280 section 5.1), dispatched from
-/// the signing key: Ed25519 keys sign with id-Ed25519 and absent
-/// parameters (RFC 8410), RSA keys with sha256WithRSAEncryption and NULL
-/// parameters (RFC 4055), and ECDSA P-256 keys with ecdsa-with-SHA256 and
-/// absent parameters (RFC 5758). Anything else is a typed rejection naming
-/// the algorithm only.
-fn algorithm_identifier(algorithm: &SignatureAlgorithm) -> Result<Vec<u8>, CaError> {
-    let (oid, null_params) = if algorithm == &PKCS_ED25519 {
-        (OID_SIG_ED25519, false)
-    } else if algorithm == &PKCS_RSA_SHA256 {
-        (OID_SIG_SHA256_RSA, true)
-    } else if algorithm == &PKCS_ECDSA_P256_SHA256 {
-        (OID_SIG_ECDSA_SHA256, false)
-    } else {
-        return Err(CaError::UnsupportedKeyType(format!(
-            "CRL signing is not supported for this CA key algorithm ({algorithm:?})"
-        )));
-    };
-
-    let mut content = oid.to_der().map_err(der_err)?;
-    if null_params {
-        content.extend_from_slice(&Null.to_der().map_err(der_err)?);
-    }
-    Ok(tlv(TAG_SEQUENCE, &content))
 }
 
 /// A chrono instant as a `der::DateTime` (whole seconds; `der::DateTime`

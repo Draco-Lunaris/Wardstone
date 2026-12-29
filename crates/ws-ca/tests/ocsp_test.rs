@@ -987,3 +987,58 @@ fn test_ocsp_response_from_ecdsa_root_verifies() {
         );
     }
 }
+
+/// A P-384 CA signs OCSP responses with ecdsa-with-SHA384 (OID
+/// 1.2.840.10045.4.3.3, parameters absent); stock OpenSSL verifies them.
+#[test]
+fn p384_ca_signs_an_ocsp_response_that_openssl_verifies() {
+    let mut ks = temp_keystore("p384-root");
+    let root = create_root(
+        &CaSpec {
+            name: "ocsp-p384-root".to_owned(),
+            subject: "Wardstone Test OCSP Root P384".to_owned(),
+            key_type: KeyAlg::EcdsaP384,
+            lifetime: CaLifetime::Root,
+        },
+        &mut ks,
+    )
+    .unwrap();
+    let leaf = issue_leaf(&root);
+
+    let response = build_ocsp_response(
+        &root.cert_pem,
+        root.private_key_der.as_slice(),
+        LEAF_SERIAL,
+        &OcspResponseSpec {
+            status: OcspStatus::Good,
+            this_update: Utc::now(),
+            next_update: Utc::now() + Duration::hours(24),
+            revoked_at: None,
+            reason: None,
+        },
+    )
+    .expect("a P-384 CA signs an OCSP response");
+
+    // ecdsa-with-SHA384 OID in DER: 06 08 2A 86 48 CE 3D 04 03 03.
+    let oid_der: [u8; 10] = [0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03];
+    assert!(
+        count_occurrences(&response, &oid_der) >= 1,
+        "the response must name ecdsa-with-SHA384 in its signature algorithm"
+    );
+    let oid_null_der: [u8; 12] = [
+        0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03, 0x05, 0x00,
+    ];
+    assert_eq!(
+        count_occurrences(&response, &oid_null_der),
+        0,
+        "the ECDSA AlgorithmIdentifier must not carry NULL parameters"
+    );
+
+    if let Some(text) = openssl_ocsp("p384-root", &root.cert_pem, &leaf.cert_pem, &response) {
+        assert!(text.contains("good"), "status must be good:\n{text}");
+        assert!(
+            text.contains("Response verify OK"),
+            "the P-384 response signature must verify:\n{text}"
+        );
+    }
+}

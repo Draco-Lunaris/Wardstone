@@ -63,9 +63,7 @@
 use chrono::{DateTime, Datelike, Timelike, Utc};
 use der::asn1::{AnyRef, BitString, GeneralizedTime, Null, ObjectIdentifier, OctetString, Uint};
 use der::{Encode, Tag};
-use rcgen::{
-    KeyPair, SignatureAlgorithm, SigningKey, PKCS_ECDSA_P256_SHA256, PKCS_ED25519, PKCS_RSA_SHA256,
-};
+use rcgen::{KeyPair, SigningKey};
 use sha1::{Digest, Sha1};
 use x509_parser::certificate::X509Certificate;
 use x509_parser::pem::parse_x509_pem;
@@ -73,24 +71,13 @@ use x509_parser::pem::parse_x509_pem;
 use crate::ca::{ensure_parent_key_matches_cert, ZeroizingKey};
 use crate::crl::CrlReason;
 use crate::error::CaError;
+use crate::sigalg::algorithm_identifier;
+use ws_core::policy::Purpose;
 
 /// The status an OCSP response reports — the same type the
 /// `ocsp_responses` table stores, re-exported so callers need not depend
 /// on `ws-core` for it.
 pub use ws_core::models::ocsp::OcspStatus;
-
-/// id-Ed25519 (RFC 8410): the signature algorithm Ed25519 CA keys sign
-/// an OCSP response with, written with absent parameters.
-const OID_SIG_ED25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
-
-/// sha256WithRSAEncryption (RFC 4055): the signature algorithm RSA CA
-/// keys sign an OCSP response with, written with NULL parameters.
-const OID_SIG_SHA256_RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.11");
-
-/// ecdsa-with-SHA256 (RFC 5758 section 3.2): the signature algorithm
-/// ECDSA P-256 CA keys sign an OCSP response with, written with absent
-/// parameters (the SPKI carries the curve).
-const OID_SIG_ECDSA_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2");
 
 /// id-sha1 (RFC 3279): the hash algorithm of the `certID` hashes —
 /// RFC 6960 section 4.1.1 makes SHA-1 mandatory to implement.
@@ -175,7 +162,7 @@ pub fn build_ocsp_response(
         .parse_x509()
         .map_err(|_| CaError::X509("CA certificate failed to parse".to_owned()))?;
 
-    let algorithm = algorithm_identifier(ca_key.algorithm())?;
+    let algorithm = algorithm_identifier(ca_key.algorithm(), Purpose::SignOcsp)?;
     let tbs = tbs_response_data(&ca_cert, serial, spec)?;
 
     // Sign the ResponseData and wrap the raw signature in a BIT STRING.
@@ -321,32 +308,6 @@ fn cert_id(ca_cert: &X509Certificate<'_>, serial: u128) -> Result<Vec<u8>, CaErr
     content.extend_from_slice(&name_hash);
     content.extend_from_slice(&key_hash);
     content.extend_from_slice(&serial);
-    Ok(tlv(TAG_SEQUENCE, &content))
-}
-
-/// The response's `AlgorithmIdentifier`, dispatched from the signing key:
-/// Ed25519 keys sign with id-Ed25519 and absent parameters (RFC 8410),
-/// RSA keys with sha256WithRSAEncryption and NULL parameters (RFC 4055),
-/// and ECDSA P-256 keys with ecdsa-with-SHA256 and absent parameters
-/// (RFC 5758). Anything else is a typed rejection naming the algorithm
-/// only.
-fn algorithm_identifier(algorithm: &SignatureAlgorithm) -> Result<Vec<u8>, CaError> {
-    let (oid, null_params) = if algorithm == &PKCS_ED25519 {
-        (OID_SIG_ED25519, false)
-    } else if algorithm == &PKCS_RSA_SHA256 {
-        (OID_SIG_SHA256_RSA, true)
-    } else if algorithm == &PKCS_ECDSA_P256_SHA256 {
-        (OID_SIG_ECDSA_SHA256, false)
-    } else {
-        return Err(CaError::UnsupportedKeyType(format!(
-            "OCSP signing is not supported for this CA key algorithm ({algorithm:?})"
-        )));
-    };
-
-    let mut content = oid.to_der().map_err(der_err)?;
-    if null_params {
-        content.extend_from_slice(&Null.to_der().map_err(der_err)?);
-    }
     Ok(tlv(TAG_SEQUENCE, &content))
 }
 

@@ -9,6 +9,7 @@ pub mod keystore;
 pub mod leafkey;
 pub mod ocsp;
 pub mod serial;
+pub mod sigalg;
 
 /// Re-export of [`ws_core::algorithms::KeyAlg`] so downstream crates can
 /// consume the key-algorithm enum through `ws-ca` alone (the dependency

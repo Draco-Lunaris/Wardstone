@@ -485,3 +485,97 @@ fn test_crl_from_ecdsa_root_verifies() {
         Err(_) => println!("openssl absent: skipping the ECDSA CRL interop check"),
     }
 }
+
+/// A P-384 CA signs its CRL with ecdsa-with-SHA384 (OID 1.2.840.10045.4.3.3)
+/// and ABSENT parameters (RFC 5758); the signature verifies in Rust and under
+/// stock `openssl crl -CAfile`.
+#[test]
+fn p384_ca_signs_a_crl_that_openssl_verifies() {
+    let mut ks = temp_keystore("p384-root");
+    let root = create_root(
+        &CaSpec {
+            name: "crl-p384-root".to_owned(),
+            subject: "Wardstone Test CRL Root P384".to_owned(),
+            key_type: KeyAlg::EcdsaP384,
+            lifetime: CaLifetime::Root,
+        },
+        &mut ks,
+    )
+    .unwrap();
+    let file = build_crl(&root.cert_pem, root.private_key_der.as_slice(), &crl_spec())
+        .expect("a P-384 CA builds a CRL");
+
+    let (_, crl_pem_block) = parse_x509_pem(file.crl_pem.as_bytes()).unwrap();
+    let (_, crl) = CertificateRevocationList::from_der(&crl_pem_block.contents).unwrap();
+    assert_eq!(
+        crl.signature_algorithm.algorithm.to_id_string(),
+        "1.2.840.10045.4.3.3",
+        "the CRL signature algorithm is ecdsa-with-SHA384"
+    );
+    assert!(
+        crl.signature_algorithm.parameters.is_none(),
+        "ECDSA AlgorithmIdentifiers carry ABSENT parameters"
+    );
+    let (_, ca_pem_block) = parse_x509_pem(root.cert_pem.as_bytes()).unwrap();
+    let ca_cert = ca_pem_block.parse_x509().unwrap();
+    crl.verify_signature(ca_cert.public_key())
+        .expect("CRL signature must verify against the P-384 CA");
+
+    let crl_path = temp_pem("p384-root", "crl");
+    let ca_path = temp_pem("p384-root", "ca");
+    fs::write(&crl_path, &file.crl_pem).unwrap();
+    fs::write(&ca_path, &root.cert_pem).unwrap();
+    let out = Command::new("openssl")
+        .arg("crl")
+        .arg("-in")
+        .arg(&crl_path)
+        .arg("-CAfile")
+        .arg(&ca_path)
+        .arg("-noout")
+        .output();
+    let _ = fs::remove_file(&crl_path);
+    let _ = fs::remove_file(&ca_path);
+    match out {
+        Ok(out) => {
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                out.status.success() && text.contains("verify OK"),
+                "openssl must verify the P-384-signed CRL, got: {text}"
+            );
+        }
+        Err(_) => println!("openssl absent: skipping the P-384 CRL interop check"),
+    }
+}
+
+/// Regression pin for the existing RSA behaviour: sha256WithRSAEncryption
+/// carries an explicit NULL parameters field (RFC 4055).
+#[test]
+fn rsa_ca_crl_identifier_has_null_parameters() {
+    let mut ks = temp_keystore("rsa-root");
+    let root = create_root(
+        &CaSpec {
+            name: "crl-rsa-root".to_owned(),
+            subject: "Wardstone Test CRL Root RSA".to_owned(),
+            key_type: KeyAlg::Rsa2048,
+            lifetime: CaLifetime::Root,
+        },
+        &mut ks,
+    )
+    .unwrap();
+    let file = build_crl(&root.cert_pem, root.private_key_der.as_slice(), &crl_spec())
+        .expect("an RSA CA builds a CRL");
+    let (_, crl_pem_block) = parse_x509_pem(file.crl_pem.as_bytes()).unwrap();
+    let (_, crl) = CertificateRevocationList::from_der(&crl_pem_block.contents).unwrap();
+    assert_eq!(
+        crl.signature_algorithm.algorithm.to_id_string(),
+        "1.2.840.113549.1.1.11"
+    );
+    assert!(
+        crl.signature_algorithm.parameters.is_some(),
+        "the RSA AlgorithmIdentifier carries NULL parameters"
+    );
+}
