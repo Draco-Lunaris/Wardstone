@@ -1341,6 +1341,52 @@ async fn a_deactivated_account_refuses_mutations_but_stays_readable() {
 // Account-key rollover
 // ---------------------------------------------------------------------------
 
+/// Invariant 9 on the key-change path: rolling the account key over to a
+/// broken RSA-1024 key is refused `badPublicKey`, and the account keeps
+/// the key it had.
+#[tokio::test]
+#[ignore = "requires a live Postgres; run with --include-ignored and DATABASE_URL set"]
+async fn key_change_to_a_broken_rsa_key_is_refused_and_the_account_keeps_its_key() {
+    let _db = lock_db().await;
+    let mut fx = fixture().await;
+
+    let (old_thumb, created) = create_account(&fx, p256()).await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let old_url = account_url(&old_thumb);
+    let key_change_url = format!("{PUBLIC_URL}/acme/{ACME_TENANT}/key-change");
+    let weak = acme_common::rsa1024();
+
+    let inner = acme_common::sign_with_header(
+        weak,
+        &json!({"alg": weak.alg_name, "jwk": weak.jwk, "url": key_change_url}),
+        &json!({"account": old_url, "oldKey": p256().jwk}),
+    );
+    let nonce = fetch_nonce(&fx).await;
+    let outer = acme_common::sign_acme_request(
+        p256(),
+        &Identity::Kid(old_url.clone()),
+        &nonce,
+        &key_change_url,
+        &acme_common::inner_jws_object(&inner),
+    );
+    let response = send(
+        &fx,
+        acme_post(&format!("/acme/{ACME_TENANT}/key-change"), &outer),
+    )
+    .await;
+    let status = response.status();
+    let problem = body_json(response).await;
+    let kept = AcmeRepo::new()
+        .get_account(&fx.pool, fx.tenant_id, &old_thumb)
+        .await
+        .expect("read the account");
+    fx.cleanup().await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+    assert_eq!(problem["type"], "urn:ietf:params:acme:error:badPublicKey");
+    assert!(kept.is_some(), "the account keeps its original key");
+}
+
 /// The §7.3.5 roll: the OUTER JWS is signed by the OLD key (kid = the
 /// account URL) with a fresh nonce, wrapping the INNER JWS — signed by
 /// the NEW key (its `jwk` embedded), SAME url, nonce OMITTED — whose

@@ -76,6 +76,13 @@ impl KeyFixture {
                 "-pkeyopt",
                 "rsa_keygen_bits:2048",
             ],
+            "RSA1024" => &[
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:1024",
+            ],
             "P256" => &[
                 "genpkey",
                 "-algorithm",
@@ -88,7 +95,7 @@ impl KeyFixture {
         };
         let pem = openssl_text(gen_args);
         let encoding_key = match kind {
-            "RSA2048" => EncodingKey::from_rsa_pem(pem.as_bytes()),
+            "RSA2048" | "RSA1024" => EncodingKey::from_rsa_pem(pem.as_bytes()),
             "P256" => EncodingKey::from_ec_pem(pem.as_bytes()),
             "ED25519" => EncodingKey::from_ed_pem(pem.as_bytes()),
             _ => unreachable!("unknown fixture kind {kind}"),
@@ -125,6 +132,12 @@ impl KeyFixture {
 pub fn rsa2048() -> &'static KeyFixture {
     static KEY: OnceLock<KeyFixture> = OnceLock::new();
     KEY.get_or_init(|| KeyFixture::generate("RSA2048", Algorithm::RS256, "RS256"))
+}
+
+/// A deliberately broken RSA-1024 key (RS256) — what invariant 9 must refuse.
+pub fn rsa1024() -> &'static KeyFixture {
+    static KEY: OnceLock<KeyFixture> = OnceLock::new();
+    KEY.get_or_init(|| KeyFixture::generate("RSA1024", Algorithm::RS256, "RS256"))
 }
 
 /// A P-256 EC key (ES256) — the rollover target and the second IP's key.

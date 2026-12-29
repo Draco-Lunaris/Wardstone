@@ -945,6 +945,9 @@ async fn key_change(
     // Settlement D8's per-account pacing (see [`check_account_rate_limit`]).
     check_account_rate_limit(&state, &account)?;
 
+    // Invariant 9: the NEW key becomes the account credential, so it meets
+    // the same floor a new-account key does.
+    account_key_policy(&inner.key)?;
     let new_thumb = ws_acme::thumbprint(&inner.key).map_err(AcmeProblem::from)?;
     let new_url = format!("{base}/acme/{}/acct/{new_thumb}", tenant.name);
     let mut tx = state.pool.begin().await?;
