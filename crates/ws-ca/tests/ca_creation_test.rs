@@ -646,3 +646,97 @@ fn test_create_root_ecdsa_p256() {
     assert!(!ski_critical(&cert), "root SKI must be non-critical");
     assert_random_serial(&cert);
 }
+
+/// Create a root of `key_type`, issue an ECDSA leaf under it, and have stock
+/// OpenSSL verify the chain. The parsed root must carry the expected public
+/// key; OpenSSL absence skips only the interop leg.
+fn root_chains_and_verifies_with_openssl(key_type: KeyAlg, label: &str) {
+    use ws_ca::issue::{sign_leaf_with, LeafSpec, SanEntry};
+
+    let mut ks = temp_keystore(label);
+    let root = create_root(
+        &CaSpec {
+            name: format!("{label}-root"),
+            subject: format!("Wardstone Test Root {label}"),
+            key_type,
+            lifetime: CaLifetime::Root,
+        },
+        &mut ks,
+    )
+    .unwrap();
+    let (_, root_block) = parse_x509_pem(root.cert_pem.as_bytes()).unwrap();
+    let root_cert = root_block.parse_x509().unwrap();
+    match (key_type, root_cert.public_key().parsed().unwrap()) {
+        (KeyAlg::Rsa4096, x509_parser::public_key::PublicKey::RSA(rsa)) => {
+            assert_eq!(rsa.key_size(), 4096);
+        }
+        (KeyAlg::EcdsaP384, x509_parser::public_key::PublicKey::EC(point)) => {
+            // Uncompressed P-384 point: 0x04 || X(48) || Y(48).
+            assert_eq!(point.data().len(), 97);
+        }
+        (alg, other) => panic!("unexpected public key for {alg:?}: {other:?}"),
+    }
+
+    let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut params = rcgen::CertificateParams::default();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "leaf.example");
+    params.subject_alt_names = vec![rcgen::SanType::DnsName("leaf.example".try_into().unwrap())];
+    let csr = params.serialize_request(&key_pair).unwrap();
+    let issued = sign_leaf_with(
+        &root.cert_pem,
+        root.private_key_der.as_slice(),
+        &csr.pem().unwrap(),
+        &LeafSpec {
+            sans: vec![SanEntry::Dns("leaf.example".to_owned())],
+            key_usages: vec![KeyUsagePurpose::DigitalSignature],
+            ekus: vec![ExtKeyUsagePurpose::ServerAuth],
+            key_type: KeyAlg::EcdsaP256,
+            lifetime: Duration::days(30),
+            subject_cn: None,
+            serial: 0x4242,
+        },
+    )
+    .expect("a registry-supported CA key signs a leaf");
+
+    let dir = std::env::temp_dir().join(format!("ws-ca-chain-{label}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let root_path = dir.join("root.pem");
+    let leaf_path = dir.join("leaf.pem");
+    fs::write(&root_path, &root.cert_pem).unwrap();
+    fs::write(&leaf_path, &issued.cert_pem).unwrap();
+    let out = std::process::Command::new("openssl")
+        .arg("verify")
+        .arg("-CAfile")
+        .arg(&root_path)
+        .arg(&leaf_path)
+        .output();
+    let _ = fs::remove_dir_all(&dir);
+    match out {
+        Ok(out) => {
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                out.status.success() && text.contains("OK"),
+                "openssl must verify the {label} chain, got: {text}"
+            );
+        }
+        Err(_) => println!("openssl absent: skipping the {label} chain interop check"),
+    }
+}
+
+#[test]
+#[ignore = "slow: RSA-4096 prime generation"]
+fn rsa4096_root_chains_and_verifies_with_openssl() {
+    root_chains_and_verifies_with_openssl(KeyAlg::Rsa4096, "rsa4096");
+}
+
+#[test]
+fn p384_root_chains_and_verifies_with_openssl() {
+    root_chains_and_verifies_with_openssl(KeyAlg::EcdsaP384, "p384");
+}

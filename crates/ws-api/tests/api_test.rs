@@ -2697,6 +2697,144 @@ async fn revoke_rejects_unknown_reason_and_oversized_detail() {
     assert_eq!(get_body["status"], "active", "the rejects never revoked");
 }
 
+/// The keygen guard: with every keygen permit held (a third concurrent
+/// RSA-3072+ generation has no permit), a generating issuance on an
+/// RSA-3072 profile and an RSA-3072 CA creation both answer 503
+/// `keygen_busy` with a `Retry-After`, while liveness stays responsive and
+/// the cheap key types (ECDSA) are never gated.
+#[tokio::test]
+#[ignore = "requires a live Postgres; run with --include-ignored and DATABASE_URL set"]
+async fn a_third_concurrent_keygen_gets_503_keygen_busy_while_health_stays_responsive() {
+    let _db = lock_db().await;
+    let mut fx = fixture().await;
+    let (ecdsa_profile_id, _ca_id) = setup_profile_and_ca(&fx).await;
+    let token = admin_token(&fx);
+
+    let rsa_profile = post_json(
+        &fx,
+        "/api/v1/profiles",
+        Some(&token),
+        json!({
+            "name": "rsa3072-profile",
+            "description": "rsa-3072 keygen guard",
+            "key_type": "rsa3072",
+            "key_usages": ["digital_signature"],
+            "eku": ["server_auth"],
+            "lifetime_days": 30,
+            "san_patterns": ["wardstone.test", "*.wardstone.test"]
+        }),
+    )
+    .await;
+    assert_eq!(rsa_profile.status(), StatusCode::CREATED, "create profile");
+    let rsa_profile: Value = serde_json::from_slice(
+        &axum::body::to_bytes(rsa_profile.into_body(), 1 << 20)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let rsa_profile_id = rsa_profile["id"].as_str().unwrap().parse::<Uuid>().unwrap();
+
+    // Hold EVERY permit: the next heavy keygen has none.
+    let held = fx
+        .state
+        .keygen
+        .clone()
+        .try_acquire_many_owned(fx.state.keygen.available_permits() as u32)
+        .expect("the test takes every keygen permit");
+
+    // Generating issuance on the RSA-3072 profile: 503 keygen_busy.
+    let res = post_json(
+        &fx,
+        "/api/v1/certificates",
+        Some(&token),
+        json!({
+            "profile_id": rsa_profile_id,
+            "subject_cn": "host.wardstone.test",
+            "sans": ["host.wardstone.test"]
+        }),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        res.headers().contains_key("retry-after"),
+        "a busy refusal tells the client when to retry"
+    );
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(error_code(&body), "keygen_busy");
+
+    // RSA-3072 CA creation: the same refusal.
+    let res = post_json(
+        &fx,
+        "/api/v1/cas",
+        Some(&token),
+        json!({
+            "name": "busy-root",
+            "subject": "Wardstone Busy Root",
+            "key_type": "rsa3072",
+            "is_root": true
+        }),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(error_code(&body), "keygen_busy");
+
+    // Liveness is untouched, answered well inside a second.
+    let started = std::time::Instant::now();
+    let res = send(
+        &fx,
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/healthz")
+            .body(axum::body::Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+
+    // ECDSA key generation is never gated.
+    let res = post_json(
+        &fx,
+        "/api/v1/certificates",
+        Some(&token),
+        json!({
+            "profile_id": ecdsa_profile_id,
+            "subject_cn": "host.wardstone.test",
+            "sans": ["host.wardstone.test"]
+        }),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK, "ECDSA keygen is not gated");
+
+    // Releasing the permits lets the RSA-3072 generation through again.
+    drop(held);
+    let res = post_json(
+        &fx,
+        "/api/v1/certificates",
+        Some(&token),
+        json!({
+            "profile_id": rsa_profile_id,
+            "subject_cn": "host.wardstone.test",
+            "sans": ["host.wardstone.test"]
+        }),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK, "permits free: keygen runs");
+
+    fx.cleanup().await;
+}
+
 /// Health and metrics are public and cheap.
 #[tokio::test]
 #[ignore = "requires a live Postgres; run with --include-ignored and DATABASE_URL set"]

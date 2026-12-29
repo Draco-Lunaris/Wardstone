@@ -3216,7 +3216,9 @@ impl From<ApiError> for AcmeProblem {
                 AcmeProblem::unauthorized(m)
             }
             ApiError::NotFound(m) => AcmeProblem::not_found(m),
-            ApiError::Conflict(m) | ApiError::Internal(m) => AcmeProblem::internal(m),
+            ApiError::Conflict(m) | ApiError::Internal(m) | ApiError::KeygenBusy(m) => {
+                AcmeProblem::internal(m)
+            }
             ApiError::RateLimited(_) => AcmeProblem {
                 status: StatusCode::TOO_MANY_REQUESTS,
                 type_urn: URN_RATE_LIMITED,

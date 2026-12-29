@@ -152,7 +152,11 @@ async fn create_ca(
     // custody on a sealed instance); for a sub-CA the engine unwraps the
     // parent's key inside `create_sub_ca`, per use.
     let keystore = state.keystore()?;
+    // The keygen guard: a large-RSA CA mint takes a permit that rides into
+    // the blocking closure; none free is a 503 `keygen_busy`, not a queue.
+    let permit = state.keygen_permit(key_type)?;
     let created = tokio::task::spawn_blocking(move || -> Result<CreatedCa, ApiError> {
+        let _permit = permit;
         let mut keystore = keystore;
         let created = match &parent {
             Some(parent) => create_sub_ca(&parent.cert_pem, &parent.id, &spec, &mut keystore),

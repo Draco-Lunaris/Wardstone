@@ -253,7 +253,7 @@ async fn issue_attempt(
     let keystore = state.keystore()?;
     let mut tx = state.pool.begin().await?;
     let Some(response) = issue_in_tx(
-        &mut tx, keystore, &profile, &ca, &revision, body, actor, cert_id, audit_id,
+        state, &mut tx, keystore, &profile, &ca, &revision, body, actor, cert_id, audit_id,
     )
     .await?
     else {
@@ -311,6 +311,7 @@ async fn issue_attempt(
 /// current revision.
 #[allow(clippy::too_many_arguments)]
 async fn issue_in_tx(
+    state: &AppState,
     exec: &mut sqlx::PgConnection,
     keystore: KeyStore,
     profile: &ProfileModel,
@@ -383,7 +384,16 @@ async fn issue_in_tx(
     // — a slow keygen must not stall the runtime's worker threads. The
     // keystore custody moves into the task; the transaction stays open
     // meanwhile (a slow signing merely extends the transaction).
+    // The keygen guard: only the server-side generation path (no CSR) is
+    // gated; the permit rides into the blocking closure and drops with it
+    // once the key is minted.
+    let permit = if body.csr_pem.is_none() {
+        state.keygen_permit(leaf_key_type(revision.key_type.as_str())?)?
+    } else {
+        None
+    };
     let signed = spawn_signing(
+        permit,
         keystore,
         ca,
         revision,
@@ -483,7 +493,9 @@ struct SignOutcome {
 }
 
 /// Spawn the blocking signing leg and map its typed failure to `ApiError`.
+#[allow(clippy::too_many_arguments)]
 async fn spawn_signing(
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
     keystore: KeyStore,
     ca: &CaModel,
     revision: &ProfileRevisionModel,
@@ -497,6 +509,7 @@ async fn spawn_signing(
     let subject_cn = subject_cn.to_string();
     let sans = sans.to_vec();
     tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let (csr_pem, private_key_pem) = match csr_pem {
             Some(csr_pem) => (csr_pem, None),
             None => {
@@ -849,7 +862,7 @@ pub async fn pull_certificate(
         // custody before the transaction begins.
         let keystore = state.keystore()?;
         let Some(response) = issue_in_tx(
-            &mut tx, keystore, &profile, &ca, &revision, &issued, &actor, cert_id, audit_id,
+            state, &mut tx, keystore, &profile, &ca, &revision, &issued, &actor, cert_id, audit_id,
         )
         .await?
         else {
