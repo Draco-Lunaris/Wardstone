@@ -241,10 +241,11 @@ async fn issue_attempt(
 
     validate_names(&revision, actor, body)?;
 
-    // The CA issues from the tenant's root (setup creates exactly one);
-    // a tenant with no CA at all is a 404 — there is nothing to issue
-    // from yet.
-    let ca = choose_ca(&state.pool, actor.tenant_id).await?;
+    // The CA is the revision's own issuing CA (its lane).
+    let ca = {
+        let mut conn = state.pool.acquire().await?;
+        ca_for_revision(&mut conn, &revision).await?
+    };
 
     // The transaction: the shared issuance core below, committed once
     // (the write-side contract). The keystore opens through the state's
@@ -322,6 +323,18 @@ async fn issue_in_tx(
     cert_id: Uuid,
     audit_id: Uuid,
 ) -> Result<Option<IssuedCertificateResponse>, ApiError> {
+    // A retired lane issues nothing new (existing certificates still
+    // revoke and appear in the CRL — those paths never read this flag).
+    if !profile.active {
+        return Err(ApiError::BadRequest {
+            code: "profile_inactive",
+            message: format!(
+                "profile {:?} is inactive and issues no new certificates",
+                profile.name
+            ),
+        });
+    }
+
     // The issuance path pre-checks the CA's remaining life and refuses —
     // it never silently issues a shortened certificate. The engine
     // refuses too (Task 7), but the API's refusal is the one the operator
@@ -735,15 +748,24 @@ fn validate_names(
     Ok(())
 }
 
-/// The tenant's issuing CA: its first root certificate authority (setup
-/// creates exactly one), else its first CA. `None` is a 404 — nothing to
-/// issue from yet.
-async fn choose_ca(pool: &sqlx::PgPool, tenant_id: Uuid) -> Result<CaModel, ApiError> {
-    let cas = CaRepo::new().list_by_tenant(pool, tenant_id).await?;
-    let chosen = cas.iter().find(|ca| ca.is_root).or_else(|| cas.first());
-    chosen.cloned().ok_or_else(|| {
-        ApiError::NotFound("no certificate authority is available to issue from".to_string())
-    })
+/// The CA a profile revision issues from: its own `issuing_ca_id` (the
+/// lane), read through the caller's connection. A revision with no
+/// issuing CA (only the display-only legacy rows) or whose CA row is
+/// gone or belongs to another tenant is a typed refusal — never a silent
+/// fall back to some other CA, which would sign under the wrong lane.
+async fn ca_for_revision(
+    conn: &mut sqlx::PgConnection,
+    revision: &ProfileRevisionModel,
+) -> Result<CaModel, ApiError> {
+    let ca_id = revision.issuing_ca_id.ok_or_else(|| ApiError::BadRequest {
+        code: "profile_has_no_issuing_ca",
+        message: "the profile revision names no issuing CA and cannot issue".to_string(),
+    })?;
+    CaRepo::new()
+        .get(&mut *conn, ca_id)
+        .await?
+        .filter(|ca| ca.tenant_id == revision.tenant_id)
+        .ok_or_else(|| ApiError::NotFound("the profile's issuing CA was not found".to_string()))
 }
 
 /// `POST /api/v1/certificates/pull` — the token-gated one-shot pull.
@@ -853,7 +875,7 @@ pub async fn pull_certificate(
 
         validate_names(&revision, &actor, &issued)?;
 
-        let ca = choose_ca(&state.pool, actor.tenant_id).await?;
+        let ca = ca_for_revision(&mut tx, &revision).await?;
 
         // The shared issuance core on the claim-and-certificate
         // transaction: the CAS collapsing to zero rows — or any later

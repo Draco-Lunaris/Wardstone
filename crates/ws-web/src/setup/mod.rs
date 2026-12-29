@@ -676,8 +676,13 @@ pub async fn run_setup(
             description: Some("created by the first-run setup".to_owned()),
             current_revision_id: None,
             created_at: Utc::now(),
+            active: true,
         };
-        let revision = template.template_for(profile_id, 1, Uuid::new_v4());
+        // Both defaults are bound to the root this setup just created —
+        // their lane (the CHECK constraint refuses an unbound revision).
+        let mut revision = template.template_for(profile_id, 1, Uuid::new_v4());
+        revision.tenant_id = tenant.id;
+        revision.issuing_ca_id = Some(root_ca.id);
         revision_ids.insert(template.name.clone(), (profile_id, revision.id));
         ProfileRepo::new()
             .insert_profile(&mut *tx, &profile)

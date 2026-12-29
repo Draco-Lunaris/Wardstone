@@ -10,14 +10,11 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::post;
 use axum::{Json, Router};
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use ws_core::models::profile::ProfileModel;
 use ws_core::models::rbac::Capability;
 use ws_core::repo::audit_repo::AuditRepo;
-use ws_core::repo::profile_repo::ProfileRepo;
 use ws_core::repo::tenant_repo::TenantRepo;
 
 use crate::auth_middleware::AuthActor;
@@ -46,9 +43,6 @@ pub struct CreateTenantBody {
 pub struct TenantCreated {
     pub id: Uuid,
     pub name: String,
-    /// How many built-in default profiles were seeded (always 2: the
-    /// `web-server` RSA and ECDSA pair).
-    pub seeded_profiles: usize,
 }
 
 /// `POST /api/v1/tenants` — `manage_system`.
@@ -68,33 +62,11 @@ async fn create_tenant(
         return Err(ApiError::bad_request("a default domain is required"));
     }
 
-    let templates = ws_core::models::profile::default_profiles(domain, &body.domain_cidrs);
-    let repos = ProfileRepo::new();
-
+    // No default profiles are seeded: a profile is bound to an issuing CA
+    // (a lane), and a brand-new tenant has none yet. Operators create the CA,
+    // then the profiles that issue from it.
     let mut tx = state.pool.begin().await?;
     let tenant = TenantRepo::new().insert(&mut *tx, name).await?;
-    for template in &templates {
-        let profile_id = Uuid::new_v4();
-        repos
-            .insert_profile(
-                &mut *tx,
-                &ProfileModel {
-                    id: profile_id,
-                    tenant_id: tenant.id,
-                    name: template.name.clone(),
-                    description: Some(format!("Built-in default profile for {domain}")),
-                    current_revision_id: None,
-                    created_at: Utc::now(),
-                },
-            )
-            .await?;
-        // The template fills its own revision number / id / created_at.
-        let revision = template.template_for(profile_id, 1, Uuid::new_v4());
-        repos.insert_revision(&mut *tx, &revision).await?;
-        repos
-            .update(&mut *tx, profile_id, None, revision.id)
-            .await?;
-    }
     AuditRepo::new()
         .record(
             &mut *tx,
@@ -114,7 +86,6 @@ async fn create_tenant(
         Json(TenantCreated {
             id: tenant.id,
             name: tenant.name,
-            seeded_profiles: templates.len(),
         }),
     ))
 }

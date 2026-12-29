@@ -603,11 +603,34 @@ fn mint_csr(cn: &str, names: &[&str]) -> String {
     csr.pem().unwrap()
 }
 
-/// Create the issuance fixture through the API itself: one `ecdsa-p256`
-/// profile with the `wardstone.test` SAN allow-list, one Ed25519 root CA.
-/// Returns `(profile_id, ca_id)`.
+/// Create an Ed25519 root CA through the API; returns its id.
+async fn create_root_ca(fixture: &Fixture, token: &str, name: &str) -> Uuid {
+    let ca_res = post_json(
+        fixture,
+        "/api/v1/cas",
+        Some(token),
+        json!({
+            "name": name,
+            "subject": format!("Wardstone Test {name}"),
+            "key_type": "ed25519",
+            "is_root": true
+        }),
+    )
+    .await;
+    assert_eq!(ca_res.status(), StatusCode::CREATED, "create CA {name}");
+    let ca_body = axum::body::to_bytes(ca_res.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let ca: Value = serde_json::from_slice(&ca_body).unwrap();
+    ca["id"].as_str().unwrap().parse::<Uuid>().unwrap()
+}
+
+/// Create the issuance fixture through the API itself: one Ed25519 root
+/// CA, then one `ecdsa-p256` profile bound to it with the `wardstone.test`
+/// SAN allow-list. Returns `(profile_id, ca_id)`.
 async fn setup_profile_and_ca(fixture: &Fixture) -> (Uuid, Uuid) {
     let token = admin_token(fixture);
+    let ca_id = create_root_ca(fixture, &token, "test-root-ca").await;
     let profile_res = post_json(
         fixture,
         "/api/v1/profiles",
@@ -615,6 +638,7 @@ async fn setup_profile_and_ca(fixture: &Fixture) -> (Uuid, Uuid) {
         json!({
             "name": "test-profile",
             "description": "issued by the api test",
+            "issuing_ca_id": ca_id,
             "key_type": "ecdsa-p256",
             "key_usages": ["digital_signature"],
             "eku": ["server_auth"],
@@ -629,25 +653,6 @@ async fn setup_profile_and_ca(fixture: &Fixture) -> (Uuid, Uuid) {
         .unwrap();
     let profile: Value = serde_json::from_slice(&profile_body).unwrap();
     let profile_id = profile["id"].as_str().unwrap().parse::<Uuid>().unwrap();
-
-    let ca_res = post_json(
-        fixture,
-        "/api/v1/cas",
-        Some(&token),
-        json!({
-            "name": "test-root-ca",
-            "subject": "Wardstone Test Root",
-            "key_type": "ed25519",
-            "is_root": true
-        }),
-    )
-    .await;
-    assert_eq!(ca_res.status(), StatusCode::CREATED, "create CA");
-    let ca_body = axum::body::to_bytes(ca_res.into_body(), 1 << 20)
-        .await
-        .unwrap();
-    let ca: Value = serde_json::from_slice(&ca_body).unwrap();
-    let ca_id = ca["id"].as_str().unwrap().parse::<Uuid>().unwrap();
 
     (profile_id, ca_id)
 }
@@ -1337,7 +1342,7 @@ async fn one_shot_bearer_refused_on_issuance_route_not_burned() {
 async fn revision_move_makes_issuance_retry_not_record_stale() {
     let _db = lock_db().await;
     let mut fx = fixture().await;
-    let (profile_id, _ca_id) = setup_profile_and_ca(&fx).await;
+    let (profile_id, ca_id) = setup_profile_and_ca(&fx).await;
     let token = admin_token(&fx);
 
     // Move the profile to revision 2 through the API.
@@ -1348,6 +1353,7 @@ async fn revision_move_makes_issuance_retry_not_record_stale() {
         .header(header::CONTENT_TYPE, "application/json")
         .body(axum::body::Body::from(
             json!({
+                "issuing_ca_id": ca_id,
                 "key_type": "ecdsa-p256",
                 "key_usages": ["digital_signature"],
                 "eku": ["server_auth"],
@@ -1655,7 +1661,7 @@ async fn capability_table_refusal_matrix() {
             "POST",
             "/api/v1/profiles".into(),
             Some(
-                json!({"name": "", "key_type": "ecdsa-p256", "key_usages": ["digital_signature"], "eku": ["server_auth"], "lifetime_days": 30, "san_patterns": ["d.test"]}),
+                json!({"name": "", "issuing_ca_id": Uuid::new_v4(), "key_type": "ecdsa-p256", "key_usages": ["digital_signature"], "eku": ["server_auth"], "lifetime_days": 30, "san_patterns": ["d.test"]}),
             ),
             Capability::ManageProfiles,
         ),
@@ -1663,7 +1669,7 @@ async fn capability_table_refusal_matrix() {
             "PUT",
             format!("/api/v1/profiles/{}", Uuid::new_v4()),
             Some(
-                json!({"key_type": "ecdsa-p256", "key_usages": ["digital_signature"], "eku": ["server_auth"], "lifetime_days": 30, "san_patterns": ["d.test"]}),
+                json!({"issuing_ca_id": Uuid::new_v4(), "key_type": "ecdsa-p256", "key_usages": ["digital_signature"], "eku": ["server_auth"], "lifetime_days": 30, "san_patterns": ["d.test"]}),
             ),
             Capability::ManageProfiles,
         ),
@@ -2318,7 +2324,7 @@ async fn ca_lifecycle_root_trust_and_key_export() {
 /// profiles, with the `tenant_created` audit row.
 #[tokio::test]
 #[ignore = "requires a live Postgres; run with --include-ignored and DATABASE_URL set"]
-async fn tenants_route_seeds_default_profiles() {
+async fn tenants_route_seeds_no_profiles_because_a_lane_needs_a_ca() {
     let _db = lock_db().await;
     let mut fx = fixture().await;
     let token = admin_token(&fx);
@@ -2338,38 +2344,17 @@ async fn tenants_route_seeds_default_profiles() {
     let tenant_id = created["id"].as_str().unwrap().parse::<Uuid>().unwrap();
     fx.extra_tenants.lock().unwrap().push(tenant_id);
 
-    // Seeded profiles: exactly the two built-ins with the domain's list.
-    // Captured BEFORE cleanup (the rows go with it).
+    // A profile is bound to an issuing CA and a new tenant has none, so no
+    // profiles are seeded. Captured BEFORE cleanup (the rows go with it).
     let profiles = ws_core::repo::profile_repo::ProfileRepo::new()
         .list_by_tenant(&fx.pool, tenant_id, 0, 100)
         .await
         .unwrap();
-    let mut revision_patterns: Vec<Vec<String>> = Vec::new();
-    for p in &profiles {
-        let rev = ws_core::repo::profile_repo::ProfileRepo::new()
-            .current_revision(&fx.pool, p.id)
-            .await
-            .unwrap()
-            .expect("the seeded profile has revision 1");
-        revision_patterns.push(rev.san_patterns);
-    }
     // The audit row is captured BEFORE cleanup too.
     let rows = audit_rows(&fx).await;
     fx.cleanup().await;
 
-    assert_eq!(profiles.len(), 2, "the two built-in default profiles");
-    let names: Vec<_> = profiles.iter().map(|p| p.name.as_str()).collect();
-    assert!(names.contains(&"web-server") && names.contains(&"web-server-ecdsa"));
-    for patterns in revision_patterns {
-        assert_eq!(
-            patterns,
-            vec![
-                "rx.test".to_string(),
-                "*.rx.test".to_string(),
-                "10.100.0.0/16".to_string()
-            ]
-        );
-    }
+    assert!(profiles.is_empty(), "no profile without an issuing CA");
 
     let created: Vec<_> = rows
         .iter()
@@ -2697,6 +2682,214 @@ async fn revoke_rejects_unknown_reason_and_oversized_detail() {
     assert_eq!(get_body["status"], "active", "the rejects never revoked");
 }
 
+/// A profile whose lifetime outlives its issuing CA is REFUSED (never
+/// clamped) on create and on revise, with the typed
+/// `ca_lifetime_exceeded` code, and nothing is written. A CA from another
+/// tenant is `issuing_ca_not_found`.
+#[tokio::test]
+#[ignore = "requires a live Postgres; run with --include-ignored and DATABASE_URL set"]
+async fn profile_lifetime_longer_than_the_cas_remaining_life_is_refused() {
+    let _db = lock_db().await;
+    let mut fx = fixture().await;
+    let token = admin_token(&fx);
+    let (_profile_id, ca_id) = setup_profile_and_ca(&fx).await;
+    // The CA has 10 days left; the profile asks for 30.
+    sqlx::query("UPDATE cas SET not_after = now() + interval '10 days' WHERE id = $1")
+        .bind(ca_id)
+        .execute(&fx.pool)
+        .await
+        .expect("shorten the CA's remaining life");
+    let body = |name: &str, ca: Uuid, days: u32| {
+        json!({
+            "name": name,
+            "issuing_ca_id": ca,
+            "key_type": "ecdsa-p256",
+            "key_usages": ["digital_signature"],
+            "eku": ["server_auth"],
+            "lifetime_days": days,
+            "san_patterns": ["wardstone.test"]
+        })
+    };
+
+    let too_long = post_json(
+        &fx,
+        "/api/v1/profiles",
+        Some(&token),
+        body("too-long", ca_id, 30),
+    )
+    .await;
+    let too_long_status = too_long.status();
+    let too_long_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(too_long.into_body(), 1 << 20)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let fits = post_json(
+        &fx,
+        "/api/v1/profiles",
+        Some(&token),
+        body("fits", ca_id, 5),
+    )
+    .await;
+    let fits_status = fits.status();
+    let fits_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(fits.into_body(), 1 << 20)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let fits_id = fits_body["id"].as_str().map(str::to_owned);
+    // Revise the fitting profile past the CA's life: refused, revision count unchanged.
+    let revise = put_json(
+        &fx,
+        &format!("/api/v1/profiles/{}", fits_id.clone().unwrap_or_default()),
+        Some(&token),
+        body("fits", ca_id, 30),
+    )
+    .await;
+    let revise_status = revise.status();
+    let revise_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(revise.into_body(), 1 << 20)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let unknown_ca = post_json(
+        &fx,
+        "/api/v1/profiles",
+        Some(&token),
+        body("no-such-ca", Uuid::new_v4(), 5),
+    )
+    .await;
+    let unknown_ca_status = unknown_ca.status();
+    let unknown_ca_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(unknown_ca.into_body(), 1 << 20)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let too_long_rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM profiles WHERE name = 'too-long'")
+            .fetch_one(&fx.pool)
+            .await
+            .expect("count the refused profile's rows");
+    let revisions: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM profile_revisions r JOIN profiles p ON p.id = r.profile_id WHERE p.name = 'fits'",
+    )
+    .fetch_one(&fx.pool)
+    .await
+    .expect("count the fitting profile's revisions");
+    fx.cleanup().await;
+
+    assert_eq!(too_long_status, StatusCode::BAD_REQUEST, "{too_long_body}");
+    assert_eq!(error_code(&too_long_body), "ca_lifetime_exceeded");
+    assert_eq!(too_long_rows, 0, "nothing is written for a refused profile");
+    assert_eq!(fits_status, StatusCode::CREATED, "{fits_body}");
+    assert_eq!(revise_status, StatusCode::BAD_REQUEST, "{revise_body}");
+    assert_eq!(error_code(&revise_body), "ca_lifetime_exceeded");
+    assert_eq!(revisions, 1, "the refused revision wrote no row");
+    assert_eq!(unknown_ca_status, StatusCode::BAD_REQUEST);
+    assert_eq!(error_code(&unknown_ca_body), "issuing_ca_not_found");
+}
+
+/// Retiring a lane: an inactive profile refuses NEW issuance with the
+/// typed `profile_inactive` code, while a certificate it already issued
+/// still revokes and stays in the feed the CRL is built from; re-enabling
+/// the profile restores issuance.
+#[tokio::test]
+#[ignore = "requires a live Postgres; run with --include-ignored and DATABASE_URL set"]
+async fn inactive_profile_refuses_new_issuance_but_existing_certificates_still_revoke_and_appear_in_the_crl(
+) {
+    let _db = lock_db().await;
+    let mut fx = fixture().await;
+    let token = admin_token(&fx);
+    let (profile_id, ca_id) = setup_profile_and_ca(&fx).await;
+    let (first_status, first) = issue_csr(
+        &fx,
+        profile_id,
+        "old.wardstone.test",
+        &["old.wardstone.test"],
+    )
+    .await;
+    assert_eq!(first_status, StatusCode::OK, "{first}");
+    let cert_id = first["certificate_id"]
+        .as_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
+
+    let off = put_json(
+        &fx,
+        &format!("/api/v1/profiles/{profile_id}/active"),
+        Some(&token),
+        json!({"active": false}),
+    )
+    .await;
+    let off_status = off.status();
+    let (refused_status, refused) = issue_csr(
+        &fx,
+        profile_id,
+        "new.wardstone.test",
+        &["new.wardstone.test"],
+    )
+    .await;
+    let revoke = post_json(
+        &fx,
+        &format!("/api/v1/certificates/{cert_id}/revoke"),
+        Some(&token),
+        json!({"reason": "superseded"}),
+    )
+    .await;
+    let revoke_status = revoke.status();
+    let in_crl_feed = ws_core::repo::certificate_repo::CertificateRepo::new()
+        .list_revoked_since(&fx.pool, ca_id, chrono::DateTime::UNIX_EPOCH)
+        .await
+        .expect("read the CRL feed");
+    let on = put_json(
+        &fx,
+        &format!("/api/v1/profiles/{profile_id}/active"),
+        Some(&token),
+        json!({"active": true}),
+    )
+    .await;
+    let on_status = on.status();
+    let (again_status, again) = issue_csr(
+        &fx,
+        profile_id,
+        "again.wardstone.test",
+        &["again.wardstone.test"],
+    )
+    .await;
+    let audits: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM audit_log WHERE action LIKE 'profile_%activated' ORDER BY created_at",
+    )
+    .fetch_all(&fx.pool)
+    .await
+    .expect("read the activation audit rows");
+    fx.cleanup().await;
+
+    assert_eq!(off_status, StatusCode::NO_CONTENT);
+    assert_eq!(refused_status, StatusCode::BAD_REQUEST, "{refused}");
+    assert_eq!(error_code(&refused), "profile_inactive");
+    assert_eq!(
+        revoke_status,
+        StatusCode::OK,
+        "an existing certificate still revokes"
+    );
+    assert!(
+        in_crl_feed.iter().any(|c| c.id == cert_id),
+        "the revoked certificate is in the CRL feed"
+    );
+    assert_eq!(on_status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        again_status,
+        StatusCode::OK,
+        "re-enabling restores issuance: {again}"
+    );
+    assert_eq!(audits, vec!["profile_deactivated", "profile_activated"]);
+}
+
 /// The keygen guard: with every keygen permit held (a third concurrent
 /// RSA-3072+ generation has no permit), a generating issuance on an
 /// RSA-3072 profile and an RSA-3072 CA creation both answer 503
@@ -2707,7 +2900,7 @@ async fn revoke_rejects_unknown_reason_and_oversized_detail() {
 async fn a_third_concurrent_keygen_gets_503_keygen_busy_while_health_stays_responsive() {
     let _db = lock_db().await;
     let mut fx = fixture().await;
-    let (ecdsa_profile_id, _ca_id) = setup_profile_and_ca(&fx).await;
+    let (ecdsa_profile_id, ca_id) = setup_profile_and_ca(&fx).await;
     let token = admin_token(&fx);
 
     let rsa_profile = post_json(
@@ -2717,6 +2910,7 @@ async fn a_third_concurrent_keygen_gets_503_keygen_busy_while_health_stays_respo
         json!({
             "name": "rsa3072-profile",
             "description": "rsa-3072 keygen guard",
+            "issuing_ca_id": ca_id,
             "key_type": "rsa3072",
             "key_usages": ["digital_signature"],
             "eku": ["server_auth"],
@@ -2881,6 +3075,7 @@ async fn profile_creation_refuses_the_star_dot_pattern() {
     let _db = lock_db().await;
     let mut fx = fixture().await;
     let token = admin_token(&fx);
+    let ca_id = create_root_ca(&fx, &token, "star-dot-root").await;
 
     let res = post_json(
         &fx,
@@ -2888,6 +3083,7 @@ async fn profile_creation_refuses_the_star_dot_pattern() {
         Some(&token),
         json!({
             "name": "bad-pattern",
+            "issuing_ca_id": ca_id,
             "key_type": "ecdsa-p256",
             "key_usages": ["digital_signature"],
             "eku": ["server_auth"],
@@ -2912,7 +3108,9 @@ async fn profile_put_persists_the_description() {
     let _db = lock_db().await;
     let mut fx = fixture().await;
     let token = admin_token(&fx);
+    let ca_id = create_root_ca(&fx, &token, "desc-edit-root").await;
     let policy = json!({
+        "issuing_ca_id": ca_id,
         "key_type": "ecdsa-p256",
         "key_usages": ["digital_signature"],
         "eku": ["server_auth"],
@@ -3004,7 +3202,11 @@ async fn profile_put_persists_the_description() {
         json!(null),
         "the cleared description round-trips as null"
     );
-    let actions: Vec<&str> = audits.iter().map(|(action, ..)| action.as_str()).collect();
+    let actions: Vec<&str> = audits
+        .iter()
+        .map(|(action, ..)| action.as_str())
+        .filter(|action| action.starts_with("profile_"))
+        .collect();
     assert_eq!(
         actions,
         vec!["profile_created", "profile_revised", "profile_revised"],
@@ -3018,7 +3220,12 @@ async fn profile_put_persists_the_description() {
 
 /// Create a profile named `name` permitting the `*.example.test` SAN
 /// wildcard, through the API; returns the profile id.
-async fn create_filter_profile(fixture: &Fixture, token: &str, name: &str) -> Uuid {
+async fn create_filter_profile(
+    fixture: &Fixture,
+    token: &str,
+    name: &str,
+    issuing_ca_id: Uuid,
+) -> Uuid {
     let res = post_json(
         fixture,
         "/api/v1/profiles",
@@ -3026,6 +3233,7 @@ async fn create_filter_profile(fixture: &Fixture, token: &str, name: &str) -> Uu
         json!({
             "name": name,
             "description": "the filtered-listing fixture profile",
+            "issuing_ca_id": issuing_ca_id,
             "key_type": "ecdsa-p256",
             "key_usages": ["digital_signature"],
             "eku": ["server_auth"],
@@ -3064,22 +3272,11 @@ async fn filtered_listing_matches_status_profile_search_and_ca() {
     let mut fx = fixture().await;
     let token = admin_token(&fx);
 
-    // Two profiles whose NAMES the profile filter keys on, one CA.
-    let web_server = create_filter_profile(&fx, &token, "web-server").await;
-    let web_server_ecdsa = create_filter_profile(&fx, &token, "web-server-ecdsa").await;
-    let res = post_json(
-        &fx,
-        "/api/v1/cas",
-        Some(&token),
-        json!({
-            "name": "filter-root-ca",
-            "subject": "Wardstone Filter Root",
-            "key_type": "ed25519",
-            "is_root": true
-        }),
-    )
-    .await;
-    assert_eq!(res.status(), StatusCode::CREATED, "create the filter CA");
+    // One CA, then two profiles (bound to it) whose NAMES the profile
+    // filter keys on.
+    let filter_ca = create_root_ca(&fx, &token, "filter-root-ca").await;
+    let web_server = create_filter_profile(&fx, &token, "web-server", filter_ca).await;
+    let web_server_ecdsa = create_filter_profile(&fx, &token, "web-server-ecdsa", filter_ca).await;
 
     // A: active, profile web-server, SAN a.example.test.
     let (a_status, a_body) =
@@ -4031,7 +4228,8 @@ async fn profile_delete_refuses_when_referenced() {
     let token = admin_token(&fx);
 
     // The unreferenced path: a fresh profile nothing has issued from.
-    let profile_id = create_filter_profile(&fx, &token, "delete-me").await;
+    let delete_ca = create_root_ca(&fx, &token, "delete-me-root").await;
+    let profile_id = create_filter_profile(&fx, &token, "delete-me", delete_ca).await;
     let delete_uri = format!("/api/v1/profiles/{profile_id}");
     let delete_status = delete_bearer(&fx, &delete_uri, &token).await.status();
     // The re-read and the audited row are captured BEFORE cleanup.

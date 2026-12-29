@@ -838,7 +838,7 @@ async fn audit_rows(env: &Env, action: &str) -> Vec<(String, String, String, Str
 /// suite's precedent uses), pinned `ecdsa-p256`, and this domain's
 /// allow-list — the plain DNS name plus its `*.` wildcard, so BOTH e2e
 /// identifier shapes (host… and *.…) fall inside the profile's SAN policy.
-async fn seed_issuing_profile(env: &Env) {
+async fn seed_issuing_profile(env: &Env, issuing_ca_id: Uuid) {
     let profile_id = Uuid::new_v4();
     let revision_id = Uuid::new_v4();
     let mut tx = env
@@ -856,6 +856,7 @@ async fn seed_issuing_profile(env: &Env) {
                 description: None,
                 current_revision_id: Some(revision_id),
                 created_at: chrono::Utc::now(),
+                active: true,
             },
         )
         .await
@@ -866,6 +867,8 @@ async fn seed_issuing_profile(env: &Env) {
             &ProfileRevisionModel {
                 id: revision_id,
                 profile_id,
+                tenant_id: env.tenant_id,
+                issuing_ca_id: Some(issuing_ca_id),
                 revision: 1,
                 name: "init".to_owned(),
                 key_type: "ecdsa-p256".to_owned(),
@@ -887,7 +890,7 @@ async fn seed_issuing_profile(env: &Env) {
 /// `ws_ca::ca::create_root` (the issuance signing leg loads it back) plus
 /// the `cas` row the CA choice needs. Returns the root certificate PEM —
 /// the chain tail the download body must carry.
-async fn seed_root_ca(env: &Env) -> String {
+async fn seed_root_ca(env: &Env) -> (String, Uuid) {
     let mut keystore = KeyStore::open_unlocked(
         &env.keys_dir,
         ws_secmem::global()
@@ -926,7 +929,7 @@ async fn seed_root_ca(env: &Env) -> String {
         )
         .await
         .expect("insert the CA row");
-    created.cert_pem
+    (created.cert_pem, created.key_pair_id)
 }
 
 // ---------------------------------------------------------------------------
@@ -1123,8 +1126,8 @@ async fn settle_http01(env: &Env, key: &KeyFixture, order_body: &Value) -> Strin
 async fn issue_certificate(env: &mut Env, identifier: &str) -> (Uuid, String) {
     let key = KeyFixture::rsa2048();
     enroll_account(env, key).await;
-    seed_issuing_profile(env).await;
-    let root_pem = seed_root_ca(env).await;
+    let (root_pem, root_id) = seed_root_ca(env).await;
+    seed_issuing_profile(env, root_id).await;
     let (order_id, order_body) = new_order(env, key, identifier).await;
     let _token = settle_http01(env, key, &order_body).await;
     let ready = poll_order_ready(env, key, order_id).await;
@@ -1185,8 +1188,8 @@ async fn acme_order_issues_end_to_end() {
 
     // -- the issuing machine, seeded server-side (the profile and the CA
     //    are setup-shaped state; the ACME protocol stays on the wire).
-    seed_issuing_profile(&env).await;
-    let root_pem = seed_root_ca(&env).await;
+    let (root_pem, root_id) = seed_root_ca(&env).await;
+    seed_issuing_profile(&env, root_id).await;
 
     // -- new-order: 201 with the Location handle and the pending object.
     let (order_id, order_body) = new_order(&env, key, "host.wardstone-e2e.test").await;
@@ -1402,8 +1405,8 @@ async fn acme_wildcard_order_issues_via_dns01() {
     let key = KeyFixture::rsa2048();
 
     let thumb = enroll_account(&env, key).await;
-    seed_issuing_profile(&env).await;
-    let root_pem = seed_root_ca(&env).await;
+    let (root_pem, root_id) = seed_root_ca(&env).await;
+    seed_issuing_profile(&env, root_id).await;
 
     let (order_id, order_body) = new_order(&env, key, "*.wardstone-e2e.test").await;
 

@@ -10,7 +10,7 @@
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,7 @@ use ws_core::models::profile::{ProfileModel, ProfileRevisionModel};
 use ws_core::models::rbac::{Capability, KeyUsagePurpose};
 use ws_core::profile_match::san_is_permitted;
 use ws_core::repo::audit_repo::AuditRepo;
+use ws_core::repo::ca_repo::CaRepo;
 use ws_core::repo::profile_repo::ProfileRepo;
 
 use crate::auth_middleware::AuthActor;
@@ -36,6 +37,7 @@ pub fn router() -> Router<AppState> {
             get(get_profile).put(update_profile).delete(delete_profile),
         )
         .route("/{id}/revisions", get(list_revisions))
+        .route("/{id}/active", put(set_active))
 }
 
 /// The profile policy body (create carries `name`; update revises the
@@ -46,6 +48,9 @@ pub struct ProfileBody {
     pub name: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
+    /// The CA that signs this profile's certificates (its lane): it must
+    /// belong to the caller's tenant and outlive the profile's lifetime.
+    pub issuing_ca_id: Uuid,
     /// Leaf key type pin (`rsa2048`, `ecdsa-p256`, ...).
     pub key_type: String,
     /// Key usages as the shared vocabulary's spellings.
@@ -67,6 +72,7 @@ pub struct ProfileBody {
 pub struct RevisionResponse {
     pub id: Uuid,
     pub profile_id: Uuid,
+    pub issuing_ca_id: Option<Uuid>,
     pub revision: i32,
     pub name: String,
     pub key_type: String,
@@ -84,6 +90,7 @@ impl RevisionResponse {
         RevisionResponse {
             id: revision.id,
             profile_id: revision.profile_id,
+            issuing_ca_id: revision.issuing_ca_id,
             revision: revision.revision,
             name: revision.name.clone(),
             key_type: revision.key_type.clone(),
@@ -107,6 +114,7 @@ pub struct ProfileResponse {
     pub name: String,
     pub description: Option<String>,
     pub current_revision: Option<RevisionResponse>,
+    pub active: bool,
     pub created_at: chrono::DateTime<Utc>,
 }
 
@@ -163,6 +171,7 @@ fn validate_policy(body: &ProfileBody) -> Result<(), ApiError> {
 /// next number), with the acting actor recorded.
 fn revision_for(
     body: &ProfileBody,
+    tenant_id: Uuid,
     profile_id: Uuid,
     profile_name: &str,
     revision_number: i32,
@@ -171,6 +180,8 @@ fn revision_for(
     Ok(ProfileRevisionModel {
         id: Uuid::new_v4(),
         profile_id,
+        tenant_id,
+        issuing_ca_id: Some(body.issuing_ca_id),
         revision: revision_number,
         name: profile_name.to_string(),
         key_type: body.key_type.clone(),
@@ -182,6 +193,91 @@ fn revision_for(
         created_at: Utc::now(),
         actor_id: actor_id.to_string(),
     })
+}
+
+/// The lane check for a create/revise body, inside the writing
+/// transaction: the named issuing CA must exist in the caller's tenant
+/// (another tenant's CA is the same 400 as a missing one), and the
+/// profile's lifetime must fit inside the CA's remaining life — a profile
+/// that could never issue a full-length certificate is REFUSED here,
+/// never clamped (issuance refuses too; this is the earlier, clearer
+/// failure).
+async fn check_issuing_ca(
+    conn: &mut sqlx::PgConnection,
+    tenant_id: Uuid,
+    body: &ProfileBody,
+) -> Result<(), ApiError> {
+    let ca = CaRepo::new()
+        .get(&mut *conn, body.issuing_ca_id)
+        .await?
+        .filter(|ca| ca.tenant_id == tenant_id)
+        .ok_or_else(|| ApiError::BadRequest {
+            code: "issuing_ca_not_found",
+            message: "the issuing CA does not exist in this tenant".to_string(),
+        })?;
+    if Utc::now() + chrono::Duration::days(i64::from(body.lifetime_days)) > ca.not_after {
+        return Err(ApiError::BadRequest {
+            code: "ca_lifetime_exceeded",
+            message: format!(
+                "the profile's {}-day lifetime would run past the issuing CA certificate's \
+                 expiry ({}); shorten the lifetime or choose a longer-lived CA",
+                body.lifetime_days,
+                ca.not_after.to_rfc3339()
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// The `PUT /api/v1/profiles/{id}/active` body.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ActiveBody {
+    pub active: bool,
+}
+
+/// `PUT /api/v1/profiles/{id}/active` — `manage_profiles`. Retires
+/// (`false`) or re-enables (`true`) a profile's lane: an inactive profile
+/// refuses new issuance on every path (manual, pull, ACME finalize) while
+/// its certificates still revoke and stay in the CRL. The flag write and
+/// its audit row commit together. Another tenant's profile is a 404.
+async fn set_active(
+    auth: AuthActor,
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<ActiveBody>,
+) -> Result<StatusCode, ApiError> {
+    auth.require(Capability::ManageProfiles)
+        .map_err(ApiError::from)?;
+    let mut tx = state.pool.begin().await?;
+    match ProfileRepo::new()
+        .set_active(&mut *tx, auth.tenant_id, id, body.active)
+        .await
+    {
+        Ok(()) => {}
+        Err(ws_core::error::CoreError::Config(_)) => {
+            return Err(ApiError::NotFound("profile not found".to_string()));
+        }
+        Err(e) => return Err(ApiError::from(e)),
+    }
+    AuditRepo::new()
+        .record(
+            &mut *tx,
+            &audit_entry(
+                &auth.0,
+                if body.active {
+                    "profile_activated"
+                } else {
+                    "profile_deactivated"
+                },
+                "profile",
+                &id.to_string(),
+                serde_json::json!({ "active": body.active }),
+            ),
+        )
+        .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `POST /api/v1/profiles` — `manage_profiles`. Creates the profile and
@@ -205,9 +301,10 @@ async fn create_profile(
     validate_policy(&body)?;
 
     let profile_id = Uuid::new_v4();
-    let revision = revision_for(&body, profile_id, name, 1, &auth.actor_id)?;
+    let revision = revision_for(&body, auth.tenant_id, profile_id, name, 1, &auth.actor_id)?;
 
     let mut tx = state.pool.begin().await?;
+    check_issuing_ca(&mut tx, auth.tenant_id, &body).await?;
     let repos = ProfileRepo::new();
     repos
         .insert_profile(
@@ -219,6 +316,7 @@ async fn create_profile(
                 description: body.description.clone(),
                 current_revision_id: None,
                 created_at: Utc::now(),
+                active: true,
             },
         )
         .await?;
@@ -250,6 +348,7 @@ async fn create_profile(
             name: name.to_string(),
             description: body.description.clone(),
             current_revision: Some(RevisionResponse::of(&revision)),
+            active: true,
             created_at: revision.created_at,
         }),
     ))
@@ -292,6 +391,7 @@ async fn update_profile(
         })?;
     let revision = revision_for(
         &body,
+        auth.tenant_id,
         id,
         &profile.name,
         current.revision + 1,
@@ -299,6 +399,7 @@ async fn update_profile(
     )?;
 
     let mut tx = state.pool.begin().await?;
+    check_issuing_ca(&mut tx, auth.tenant_id, &body).await?;
     repos.insert_revision(&mut *tx, &revision).await?;
     match repos
         .update(&mut *tx, id, Some(current.id), revision.id)
@@ -350,6 +451,7 @@ async fn update_profile(
         name: profile.name,
         description: stored.description,
         current_revision: Some(RevisionResponse::of(&revision)),
+        active: stored.active,
         created_at: revision.created_at,
     }))
 }
@@ -429,6 +531,7 @@ async fn list_profiles(
             name: profile.name,
             description: profile.description,
             current_revision: None,
+            active: profile.active,
             created_at: profile.created_at,
         })
         .collect();
@@ -457,6 +560,7 @@ async fn get_profile(
         name: profile.name,
         description: profile.description,
         current_revision: current.as_ref().map(RevisionResponse::of),
+        active: profile.active,
         created_at: profile.created_at,
     }))
 }

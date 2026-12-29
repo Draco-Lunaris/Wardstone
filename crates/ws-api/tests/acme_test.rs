@@ -1842,6 +1842,7 @@ fn profile_row(tenant_id: Uuid, name: &str) -> ProfileModel {
         description: None,
         current_revision_id: None,
         created_at: chrono::Utc::now(),
+        active: true,
     }
 }
 
@@ -4239,7 +4240,7 @@ fn member_b64url(pem: &str) -> String {
 /// `ecdsa-p256`, and the wardstone.test allow-list. The plain
 /// [`seed_profile`] rows carry no revision — fine for new-order, but
 /// finalize's issuance needs one.
-async fn seed_issuing_profile(fixture: &Fixture, name: &str) {
+async fn seed_issuing_profile(fixture: &Fixture, name: &str, issuing_ca_id: Uuid) {
     let profile_id = Uuid::new_v4();
     let revision_id = Uuid::new_v4();
     let mut tx = fixture
@@ -4257,6 +4258,7 @@ async fn seed_issuing_profile(fixture: &Fixture, name: &str) {
                 description: None,
                 current_revision_id: Some(revision_id),
                 created_at: chrono::Utc::now(),
+                active: true,
             },
         )
         .await
@@ -4267,6 +4269,8 @@ async fn seed_issuing_profile(fixture: &Fixture, name: &str) {
             &ProfileRevisionModel {
                 id: revision_id,
                 profile_id,
+                tenant_id: fixture.tenant_id,
+                issuing_ca_id: Some(issuing_ca_id),
                 revision: 1,
                 name: "init".to_owned(),
                 key_type: "ecdsa-p256".to_owned(),
@@ -4287,8 +4291,9 @@ async fn seed_issuing_profile(fixture: &Fixture, name: &str) {
 /// A REAL root CA for the fixture tenant: the key minted into the fixture
 /// keystore through `ws_ca::ca::create_root` (the issuance signing leg
 /// loads it back) plus the `cas` row `choose_ca` needs. Returns the root
-/// certificate PEM — the chain tail the download body must carry.
-async fn seed_root_ca(fixture: &Fixture) -> String {
+/// certificate PEM — the chain tail the download body must carry — and the
+/// CA's id (the lane the issuing profile binds to).
+async fn seed_root_ca(fixture: &Fixture) -> (String, Uuid) {
     let mut keystore = fixture.state.keystore().expect("open the fixture keystore");
     let created = create_root(
         &CaSpec {
@@ -4320,7 +4325,7 @@ async fn seed_root_ca(fixture: &Fixture) -> String {
         )
         .await
         .expect("insert the CA row");
-    created.cert_pem
+    (created.cert_pem, created.key_pair_id)
 }
 
 /// The Task-8 issuance prelude, up to a usable order machine: account +
@@ -4329,8 +4334,9 @@ async fn seed_root_ca(fixture: &Fixture) -> String {
 async fn setup_issuance(fixture: &Fixture, key: &KeyFixture) -> String {
     let (_thumb, created) = create_account(fixture, key).await;
     assert_eq!(created.status(), StatusCode::CREATED, "the account enrols");
-    seed_issuing_profile(fixture, "web-server").await;
-    seed_root_ca(fixture).await
+    let (root_pem, root_id) = seed_root_ca(fixture).await;
+    seed_issuing_profile(fixture, "web-server", root_id).await;
+    root_pem
 }
 
 /// One order on `identifier`, driven to `ready` by seeding the outcome
