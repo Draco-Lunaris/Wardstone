@@ -22,9 +22,11 @@ import { useAuthState } from "../lib/auth";
 import {
   deactivateAcmeAccount,
   fetchAcmeAccounts,
+  fetchAcmeLanes,
   fetchAcmeOrders,
   identifierValues,
   type AcmeAccount,
+  type AcmeLane,
   type AcmeOrder,
 } from "../lib/acme";
 import { hasCapability } from "../lib/certs";
@@ -98,6 +100,24 @@ export default function Acme() {
   // ordinary no-order state) or the failure panel.
   const [notice, setNotice] = useState<string | null>(null);
   const [noticeError, setNoticeError] = useState<ApiError | null>(null);
+
+  // The lane directories are advisory: a failure hides the panel and
+  // never blocks the accounts view.
+  const [lanes, setLanes] = useState<AcmeLane[]>([]);
+  useEffect(() => {
+    if (!canRead) {
+      return;
+    }
+    let cancelled = false;
+    fetchAcmeLanes()
+      .then((rows) => {
+        if (!cancelled) setLanes(rows);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [canRead]);
 
   useEffect(() => {
     if (!canRead) {
@@ -251,6 +271,22 @@ export default function Acme() {
       <div className="page-header">
         <h1>ACME</h1>
       </div>
+
+      {lanes.length > 0 && (
+        <section className="subpanel">
+          <h2>Lane directories</h2>
+          <p className="muted">
+            Point an ACME client at its profile's directory to issue from that profile.
+          </p>
+          <ul>
+            {lanes.map((lane) => (
+              <li key={lane.profile_name}>
+                {lane.profile_name}: <code>{lane.directory_url ?? lane.directory_path}</code>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
 
       {notice && <p className="muted">{notice}</p>}
       {noticeError && (

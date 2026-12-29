@@ -5673,3 +5673,134 @@ async fn a_policy_refused_csr_is_a_400_with_the_code_and_a_refusal_audit_row() {
     assert!(!rows.iter().any(|(a, ..)| a == "cert_issued"));
     fx.cleanup().await;
 }
+
+async fn body_json(res: TestResponse) -> Value {
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+/// `GET /api/v1/algorithms` lists every registered key algorithm with its
+/// registry status; any authenticated actor may read it.
+#[tokio::test]
+#[ignore = "requires a live Postgres; run with --include-ignored and DATABASE_URL set"]
+async fn algorithms_endpoint_lists_every_registered_key_with_status() {
+    let _db = lock_db().await;
+    let mut fx = fixture().await;
+    let token = admin_token(&fx);
+
+    let res = get_bearer(&fx, "/api/v1/algorithms", &token).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let list = body_json(res).await;
+    let list = list.as_array().unwrap();
+    let ids: Vec<&str> = list.iter().map(|a| a["id"].as_str().unwrap()).collect();
+    assert_eq!(
+        ids,
+        [
+            "rsa2048",
+            "rsa3072",
+            "rsa4096",
+            "ecdsa-p256",
+            "ecdsa-p384",
+            "ed25519"
+        ]
+    );
+    let rsa4096 = &list[2];
+    assert_eq!(rsa4096["status"], "deprecated");
+    assert_eq!(rsa4096["deprecated_after"], 2030);
+    assert_eq!(rsa4096["leaf"], true);
+    assert_eq!(rsa4096["ca"], true);
+    assert_eq!(rsa4096["pq"], false);
+    fx.cleanup().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a live Postgres; run with --include-ignored and DATABASE_URL set"]
+async fn algorithms_endpoint_requires_authentication() {
+    let _db = lock_db().await;
+    let mut fx = fixture().await;
+    let res = send(
+        &fx,
+        Request::builder()
+            .method("GET")
+            .uri("/api/v1/algorithms")
+            .body(axum::body::Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    fx.cleanup().await;
+}
+
+/// The CA and profile DTOs report the registry status of their key, the
+/// weakest status along the chain, and the 2035 advisory for a CA whose
+/// deprecated key outlives the NIST disallow date.
+#[tokio::test]
+#[ignore = "requires a live Postgres; run with --include-ignored and DATABASE_URL set"]
+async fn ca_dto_reports_key_status_and_the_2035_advisory() {
+    let _db = lock_db().await;
+    let mut fx = fixture().await;
+    let token = admin_token(&fx);
+    let (profile_id, ca_id) = setup_profile_and_ca(&fx).await;
+
+    sqlx::query("UPDATE cas SET not_after = '2030-01-01T00:00:00Z' WHERE id = $1")
+        .bind(ca_id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let cas = body_json(get_bearer(&fx, "/api/v1/cas", &token).await).await;
+    let ca = &cas[0];
+    assert_eq!(ca["key_status"], "deprecated");
+    assert_eq!(ca["chain_weakest"], "deprecated");
+    assert!(ca["advisory"].is_null(), "a short-lived CA has no advisory");
+
+    sqlx::query("UPDATE cas SET not_after = '2037-01-01T00:00:00Z' WHERE id = $1")
+        .bind(ca_id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let cas = body_json(get_bearer(&fx, "/api/v1/cas", &token).await).await;
+    let advisory = cas[0]["advisory"].as_str().expect("the 2035 advisory");
+    assert!(advisory.contains("2035"), "{advisory}");
+
+    let profile =
+        body_json(get_bearer(&fx, &format!("/api/v1/profiles/{profile_id}"), &token).await).await;
+    assert_eq!(profile["key_status"], "deprecated");
+    assert_eq!(profile["chain_weakest"], "deprecated");
+    fx.cleanup().await;
+}
+
+/// `GET /api/v1/acme/lanes` names the lane directory of every ACTIVE
+/// profile (the UI prints it); an inactive profile has none, and the
+/// route is `read_acme`-gated.
+#[tokio::test]
+#[ignore = "requires a live Postgres; run with --include-ignored and DATABASE_URL set"]
+async fn acme_lanes_list_the_directory_of_each_active_profile() {
+    let _db = lock_db().await;
+    let mut fx = fixture().await;
+    let token = admin_token(&fx);
+    let (profile_id, _ca_id) = setup_profile_and_ca(&fx).await;
+
+    let lanes = body_json(get_bearer(&fx, "/api/v1/acme/lanes", &token).await).await;
+    let lanes = lanes.as_array().unwrap();
+    assert_eq!(lanes.len(), 1);
+    assert_eq!(lanes[0]["profile_name"], "test-profile");
+    assert_eq!(
+        lanes[0]["directory_path"],
+        format!("/acme/{API_TENANT}/test-profile/directory")
+    );
+
+    sqlx::query("UPDATE profiles SET active = false WHERE id = $1")
+        .bind(profile_id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let lanes = body_json(get_bearer(&fx, "/api/v1/acme/lanes", &token).await).await;
+    assert!(lanes.as_array().unwrap().is_empty(), "inactive: no lane");
+
+    let nobody = api_token(&fx, &[Capability::ReadProfiles]).await;
+    let res = get_bearer(&fx, "/api/v1/acme/lanes", &nobody).await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    fx.cleanup().await;
+}

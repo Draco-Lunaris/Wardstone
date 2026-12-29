@@ -3642,6 +3642,50 @@ pub fn rest_router() -> Router<AppState> {
         .route("/accounts/{id}", get(rest_get_account))
         .route("/accounts/{id}/deactivate", post(rest_deactivate_account))
         .route("/orders", get(rest_list_orders))
+        .route("/lanes", get(rest_list_lanes))
+}
+
+/// One lane (an ACTIVE profile's own directory) as the operator view
+/// prints it. `directory_url` is absolute only when `WARDSTONE_PUBLIC_URL`
+/// is configured (the Host header is never consulted); the path is
+/// always present.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct AcmeLaneResponse {
+    pub profile_name: String,
+    pub directory_path: String,
+    pub directory_url: Option<String>,
+}
+
+/// `GET /api/v1/acme/lanes` — `read_acme`. One entry per active profile
+/// of the actor's own tenant.
+async fn rest_list_lanes(
+    auth: AuthActor,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<AcmeLaneResponse>>, ApiError> {
+    auth.require(Capability::ReadAcme).map_err(ApiError::from)?;
+    let tenant = TenantRepo::new()
+        .get_by_id(&state.pool, auth.tenant_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("tenant not found".to_string()))?;
+    let base = public_base(&state).ok();
+    let profiles = ProfileRepo::new()
+        .list_by_tenant(&state.pool, auth.tenant_id, 0, 500)
+        .await?;
+    Ok(Json(
+        profiles
+            .into_iter()
+            .filter(|profile| profile.active)
+            .map(|profile| {
+                let path = format!("/acme/{}/{}/directory", tenant.name, profile.name);
+                AcmeLaneResponse {
+                    directory_url: base.as_ref().map(|base| format!("{base}{path}")),
+                    directory_path: path,
+                    profile_name: profile.name,
+                }
+            })
+            .collect(),
+    ))
 }
 
 /// One ACME account as the operator list answers it: the display-relevant

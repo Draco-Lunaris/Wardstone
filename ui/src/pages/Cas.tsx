@@ -12,6 +12,7 @@
 
 import { Fragment, useEffect, useState } from "react";
 
+import AlgorithmChip from "../components/AlgorithmChip";
 import { ApiError } from "../lib/api";
 import { useAuthState } from "../lib/auth";
 import {
@@ -190,7 +191,9 @@ export default function Cas() {
                       {ca.is_root ? "root" : "intermediate"}
                     </span>
                   </td>
-                  <td>{ca.key_type}</td>
+                  <td>
+                    <AlgorithmChip id={ca.key_type} />
+                  </td>
                   <td>{formatDate(ca.not_after)}</td>
                   <td>
                     <button
@@ -253,6 +256,11 @@ function CaDetails({
   const aia = parseAiaUris(ca.cert_pem);
   return (
     <div className="subpanel">
+      {ca.advisory && (
+        <p className="error-panel" role="note">
+          {ca.advisory}
+        </p>
+      )}
       <dl className="detail-grid">
         <dt>Subject</dt>
         <dd>{ca.subject}</dd>

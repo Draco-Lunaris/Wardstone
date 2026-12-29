@@ -22,6 +22,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 
+import AlgorithmChip from "../components/AlgorithmChip";
 import { ApiError } from "../lib/api";
 import { useAuthState } from "../lib/auth";
 import {
@@ -230,8 +231,8 @@ export default function Issuance() {
         </select>
         {revision && (
           <p className="muted profile-policy">
-            Pins {revision.key_type}, a {revision.lifetime_days}-day lifetime, SAN
-            patterns: {revision.san_patterns.join(", ")}
+            Pins <AlgorithmChip id={revision.key_type} />, a {revision.lifetime_days}-day
+            lifetime, SAN patterns: {revision.san_patterns.join(", ")}
           </p>
         )}
 

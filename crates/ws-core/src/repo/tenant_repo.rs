@@ -86,6 +86,21 @@ impl TenantRepo {
         Ok(row.map(Into::into))
     }
 
+    /// Look up a tenant by id; `None` when absent.
+    pub async fn get_by_id(
+        &self,
+        executor: impl PgExecutor<'_>,
+        id: Uuid,
+    ) -> Result<Option<crate::models::tenant::Tenant>, CoreError> {
+        let row: Option<TenantRow> =
+            sqlx::query_as("SELECT id, name, created_at FROM tenants WHERE id = $1")
+                .bind(id)
+                .fetch_optional(executor)
+                .await?;
+
+        Ok(row.map(Into::into))
+    }
+
     /// All tenants, ordered by name for stable output.
     pub async fn list(
         &self,

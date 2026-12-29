@@ -7,12 +7,15 @@
 
 import { Fragment, useEffect, useState } from "react";
 
+import AlgorithmChip from "../components/AlgorithmChip";
 import { ApiError } from "../lib/api";
 import { useAuthState } from "../lib/auth";
 import {
+  fetchCas,
   fetchProfile,
   fetchProfiles,
   hasCapability,
+  type Ca,
   type Profile,
   type ProfileRevision,
 } from "../lib/certs";
@@ -121,6 +124,7 @@ export default function Profiles() {
             <tr>
               <th>Name</th>
               <th>Description</th>
+              <th>Status</th>
               <th>Created</th>
               <th aria-label="Details" />
             </tr>
@@ -131,6 +135,13 @@ export default function Profiles() {
                 <tr className="cert-row">
                   <td>{profile.name}</td>
                   <td>{profile.description ?? <span className="muted">—</span>}</td>
+                  <td>
+                    <span
+                      className={`status-badge ${profile.active ? "status-active" : "status-muted"}`}
+                    >
+                      {profile.active ? "active" : "inactive"}
+                    </span>
+                  </td>
                   <td>{formatDate(profile.created_at)}</td>
                   <td>
                     <button
@@ -145,7 +156,7 @@ export default function Profiles() {
                 </tr>
                 {expandedId === profile.id && (
                   <tr>
-                    <td colSpan={4} className="ca-detail-cell">
+                    <td colSpan={5} className="ca-detail-cell">
                       <ProfileDetails profile={detail} loading={detailLoading} error={detailError} />
                     </td>
                   </tr>
@@ -187,8 +198,16 @@ function ProfileDetails({
           <dd>
             #{revision.revision} ({new Date(revision.created_at).toLocaleDateString()})
           </dd>
+          <dt>Issuing CA</dt>
+          <dd>
+            <IssuingCa id={revision.issuing_ca_id} />
+          </dd>
           <dt>Key type</dt>
-          <dd>{revision.key_type}</dd>
+          <dd>
+            <AlgorithmChip id={revision.key_type} />
+          </dd>
+          <dt>Weakest in chain</dt>
+          <dd>{profile?.chain_weakest ?? "—"}</dd>
           <dt>Lifetime</dt>
           <dd>{revision.lifetime_days} days</dd>
           <dt>Key usages</dt>
@@ -203,4 +222,25 @@ function ProfileDetails({
       )}
     </div>
   );
+}
+
+// The issuing CA's name. The CA list is fetched on demand; a failure (or
+// a missing read_cas capability) falls back to the bare id.
+function IssuingCa({ id }: { id: string | null }) {
+  const [cas, setCas] = useState<Ca[] | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    fetchCas()
+      .then((rows) => {
+        if (!cancelled) setCas(rows);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+  if (!id) {
+    return <span className="muted">— (unbound)</span>;
+  }
+  return <>{cas?.find((ca) => ca.id === id)?.name ?? id}</>;
 }

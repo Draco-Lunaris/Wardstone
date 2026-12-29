@@ -71,6 +71,12 @@ pub struct CaResponse {
     pub is_root: bool,
     pub parent_id: Option<Uuid>,
     pub key_type: String,
+    /// The registry status of the CA key.
+    pub key_status: &'static str,
+    /// The weakest registry status along this CA's chain.
+    pub chain_weakest: &'static str,
+    /// Set when a deprecated key is certified past the NIST disallow year.
+    pub advisory: Option<String>,
     pub not_before: DateTime<Utc>,
     pub not_after: DateTime<Utc>,
     pub cert_pem: String,
@@ -78,7 +84,9 @@ pub struct CaResponse {
 }
 
 impl CaResponse {
-    fn of(ca: &CaModel) -> Self {
+    /// `chain` is every CA of the tenant (the weakest-status walk reads
+    /// the ancestors from it).
+    fn of(ca: &CaModel, chain: &[CaModel]) -> Self {
         CaResponse {
             id: ca.id,
             tenant_id: ca.tenant_id,
@@ -87,6 +95,9 @@ impl CaResponse {
             is_root: ca.is_root,
             parent_id: ca.parent_id,
             key_type: ca.key_type.as_str().to_string(),
+            key_status: crate::routes::algorithms::key_status(ca.key_type.as_str()),
+            chain_weakest: crate::routes::algorithms::chain_weakest(chain, Some(ca.id), None),
+            advisory: crate::routes::algorithms::advisory(ca),
             not_before: ca.not_before,
             not_after: ca.not_after,
             cert_pem: ca.cert_pem.clone(),
@@ -214,7 +225,10 @@ async fn create_ca(
         .await?;
     tx.commit().await?;
 
-    Ok((StatusCode::CREATED, Json(CaResponse::of(&ca))))
+    let chain = CaRepo::new()
+        .list_by_tenant(&state.pool, auth.tenant_id)
+        .await?;
+    Ok((StatusCode::CREATED, Json(CaResponse::of(&ca, &chain))))
 }
 
 /// `GET /api/v1/cas` — `read_cas`.
@@ -223,12 +237,10 @@ async fn list_cas(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<CaResponse>>, ApiError> {
     auth.require(Capability::ReadCas).map_err(ApiError::from)?;
-    let cas = CaRepo::new()
+    let all = CaRepo::new()
         .list_by_tenant(&state.pool, auth.tenant_id)
-        .await?
-        .iter()
-        .map(CaResponse::of)
-        .collect();
+        .await?;
+    let cas = all.iter().map(|ca| CaResponse::of(ca, &all)).collect();
     Ok(Json(cas))
 }
 

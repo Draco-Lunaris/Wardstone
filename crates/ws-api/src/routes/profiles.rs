@@ -114,8 +114,35 @@ pub struct ProfileResponse {
     pub name: String,
     pub description: Option<String>,
     pub current_revision: Option<RevisionResponse>,
+    /// The registry status of the pinned leaf key (absent without a
+    /// current revision, e.g. in the list).
+    pub key_status: Option<&'static str>,
+    /// The weakest registry status across the leaf key and the issuing
+    /// CA's chain.
+    pub chain_weakest: Option<&'static str>,
     pub active: bool,
     pub created_at: chrono::DateTime<Utc>,
+}
+
+/// The two status fields of a profile DTO for `revision` (`None` pair
+/// when there is no revision to judge).
+async fn status_fields(
+    state: &AppState,
+    tenant_id: Uuid,
+    revision: Option<&ProfileRevisionModel>,
+) -> Result<(Option<&'static str>, Option<&'static str>), ApiError> {
+    let Some(revision) = revision else {
+        return Ok((None, None));
+    };
+    let cas = CaRepo::new().list_by_tenant(&state.pool, tenant_id).await?;
+    Ok((
+        Some(crate::routes::algorithms::key_status(&revision.key_type)),
+        Some(crate::routes::algorithms::chain_weakest(
+            &cas,
+            revision.issuing_ca_id,
+            Some(&revision.key_type),
+        )),
+    ))
 }
 
 /// Validate the policy fields of a create/update body: an unknown key
@@ -348,9 +375,13 @@ async fn create_profile(
         .await?;
     tx.commit().await?;
 
+    let (key_status, chain_weakest) =
+        status_fields(&state, auth.tenant_id, Some(&revision)).await?;
     Ok((
         StatusCode::CREATED,
         Json(ProfileResponse {
+            key_status,
+            chain_weakest,
             id: profile_id,
             tenant_id: auth.tenant_id,
             name: name.to_string(),
@@ -453,7 +484,11 @@ async fn update_profile(
         .get_profile(&state.pool, id)
         .await?
         .ok_or_else(|| ApiError::NotFound("profile not found".to_string()))?;
+    let (key_status, chain_weakest) =
+        status_fields(&state, auth.tenant_id, Some(&revision)).await?;
     Ok(Json(ProfileResponse {
+        key_status,
+        chain_weakest,
         id,
         tenant_id: auth.tenant_id,
         name: profile.name,
@@ -539,6 +574,8 @@ async fn list_profiles(
             name: profile.name,
             description: profile.description,
             current_revision: None,
+            key_status: None,
+            chain_weakest: None,
             active: profile.active,
             created_at: profile.created_at,
         })
@@ -562,7 +599,11 @@ async fn get_profile(
         .filter(|profile| profile.tenant_id == auth.tenant_id)
         .ok_or_else(|| ApiError::NotFound("profile not found".to_string()))?;
     let current = repos.current_revision(&state.pool, id).await?;
+    let (key_status, chain_weakest) =
+        status_fields(&state, auth.tenant_id, current.as_ref()).await?;
     Ok(Json(ProfileResponse {
+        key_status,
+        chain_weakest,
         id: profile.id,
         tenant_id: profile.tenant_id,
         name: profile.name,

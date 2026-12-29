@@ -105,11 +105,18 @@ export interface Profile {
   name: string;
   description: string | null;
   current_revision: ProfileRevision | null;
+  /** An inactive profile issues nothing and has no ACME lane. */
+  active: boolean;
+  /** Registry status of the pinned key (null without a current revision). */
+  key_status: string | null;
+  /** Weakest registry status across the leaf key and the issuing chain. */
+  chain_weakest: string | null;
   created_at: string;
 }
 
 export interface ProfileRevision {
   id: string;
+  issuing_ca_id: string | null;
   revision: number;
   name: string;
   key_type: string;
@@ -137,6 +144,10 @@ export interface CaSummary {
 export interface Ca extends CaSummary {
   parent_id: string | null;
   key_type: string;
+  key_status: string;
+  chain_weakest: string;
+  /** Set when a deprecated key is certified past the NIST disallow year. */
+  advisory: string | null;
   not_before: string;
   not_after: string;
   cert_pem: string;
