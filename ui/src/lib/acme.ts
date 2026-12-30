@@ -179,3 +179,15 @@ export function deactivateAcmeAccount(id: string): Promise<AcmeDeactivateRespons
     { method: "POST", body: JSON.stringify({}) },
   );
 }
+/** One ACME lane: an active profile's own directory
+ * (`GET /api/v1/acme/lanes`). `directory_url` is absolute only when the
+ * server has `WARDSTONE_PUBLIC_URL` configured; the path always exists. */
+export interface AcmeLane {
+  profile_name: string;
+  directory_path: string;
+  directory_url: string | null;
+}
+
+export function fetchAcmeLanes(): Promise<AcmeLane[]> {
+  return apiFetch<AcmeLane[]>(`${ACME_BASE}/lanes`);
+}

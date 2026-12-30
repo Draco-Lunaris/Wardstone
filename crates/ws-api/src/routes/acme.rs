@@ -209,6 +209,10 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route("/{tenant}/acct/{account}", post(account_url))
         .route("/{tenant}/acct/{account}/orders", post(account_orders))
         .route("/{tenant}/new-order", post(new_order))
+        // Lanes: a profile's own directory, and the new-order URL it
+        // advertises (the profile is fixed by the URL).
+        .route("/{tenant}/{profile}/directory", get(lane_directory))
+        .route("/{tenant}/lanes/{profile}/new-order", post(lane_new_order))
         .route("/{tenant}/orders/{order}", post(order_url))
         .route("/{tenant}/orders/{order}/finalize", post(finalize_order))
         .route(
@@ -271,13 +275,39 @@ async fn directory(
     State(state): State<AppState>,
     Path(tenant_name): Path<String>,
 ) -> Result<Response, AcmeProblem> {
-    let tenant = resolve_tenant(&state, &tenant_name).await?;
-    let base = public_base(&state)?;
+    directory_for(&state, &tenant_name, None).await
+}
+
+/// `GET /acme/{tenant}/{profile}/directory` — a lane's directory: the same
+/// object with `newOrder` pointing at the lane's own URL. Accounts stay
+/// tenant-scoped, so every other URL is the shared tenant one. An unknown
+/// or inactive profile is the same 404.
+async fn lane_directory(
+    State(state): State<AppState>,
+    Path((tenant_name, profile)): Path<(String, String)>,
+) -> Result<Response, AcmeProblem> {
+    directory_for(&state, &tenant_name, Some(&profile)).await
+}
+
+async fn directory_for(
+    state: &AppState,
+    tenant_name: &str,
+    lane: Option<&str>,
+) -> Result<Response, AcmeProblem> {
+    let tenant = resolve_tenant(state, tenant_name).await?;
+    let base = public_base(state)?;
     let tenant_base = format!("{base}/acme/{}", tenant.name);
+    let new_order_url = match lane {
+        None => format!("{tenant_base}/new-order"),
+        Some(profile) => {
+            lane_profile(state, &tenant, profile).await?;
+            format!("{tenant_base}/lanes/{profile}/new-order")
+        }
+    };
     let directory = json!({
         "newNonce": format!("{base}/acme/new-nonce"),
         "newAccount": format!("{tenant_base}/new-account"),
-        "newOrder": format!("{tenant_base}/new-order"),
+        "newOrder": new_order_url,
         "revokeCert": format!("{tenant_base}/revoke-cert"),
         "keyChange": format!("{tenant_base}/key-change"),
     });
@@ -394,6 +424,7 @@ async fn new_account(
     let body: NewAccountPayload = serde_json::from_value(jws.payload).map_err(|_| {
         AcmeProblem::malformed("the new-account payload is not a valid request object")
     })?;
+    account_key_policy(&jws.key)?;
     let thumbprint = ws_acme::thumbprint(&jws.key).map_err(AcmeProblem::from)?;
     let account_url_str = format!("{base}/acme/{}/acct/{thumbprint}", tenant.name);
 
@@ -914,6 +945,9 @@ async fn key_change(
     // Settlement D8's per-account pacing (see [`check_account_rate_limit`]).
     check_account_rate_limit(&state, &account)?;
 
+    // Invariant 9: the NEW key becomes the account credential, so it meets
+    // the same floor a new-account key does.
+    account_key_policy(&inner.key)?;
     let new_thumb = ws_acme::thumbprint(&inner.key).map_err(AcmeProblem::from)?;
     let new_url = format!("{base}/acme/{}/acct/{new_thumb}", tenant.name);
     let mut tx = state.pool.begin().await?;
@@ -1080,9 +1114,47 @@ async fn new_order(
     Path(tenant_name): Path<String>,
     raw: Bytes,
 ) -> Result<Response, AcmeProblem> {
+    new_order_for(state, tenant_name, None, raw).await
+}
+
+/// `POST /acme/{tenant}/lanes/{profile}/new-order` — the order front door
+/// for one lane: the profile comes from the URL (a `profile` member that
+/// disagrees is `malformed`), and the JWS must be bound to THIS URL.
+async fn lane_new_order(
+    State(state): State<AppState>,
+    Path((tenant_name, profile)): Path<(String, String)>,
+    raw: Bytes,
+) -> Result<Response, AcmeProblem> {
+    new_order_for(state, tenant_name, Some(profile), raw).await
+}
+
+/// The tenant's ACTIVE profile a lane URL names, or the lane 404.
+async fn lane_profile(state: &AppState, tenant: &Tenant, profile: &str) -> Result<(), AcmeProblem> {
+    let found = ProfileRepo::new()
+        .get_by_name(&state.pool, tenant.id, profile)
+        .await?
+        .filter(|profile| profile.active);
+    match found {
+        Some(_) => Ok(()),
+        None => Err(AcmeProblem::not_found("no such lane")),
+    }
+}
+
+async fn new_order_for(
+    state: AppState,
+    tenant_name: String,
+    lane: Option<String>,
+    raw: Bytes,
+) -> Result<Response, AcmeProblem> {
     let tenant = resolve_tenant(&state, &tenant_name).await?;
     let base = public_base(&state)?;
-    let expected_url = format!("{base}/acme/{}/new-order", tenant.name);
+    if let Some(profile) = lane.as_deref() {
+        lane_profile(&state, &tenant, profile).await?;
+    }
+    let expected_url = match lane.as_deref() {
+        None => format!("{base}/acme/{}/new-order", tenant.name),
+        Some(profile) => format!("{base}/acme/{}/lanes/{profile}/new-order", tenant.name),
+    };
     let raw = flattened_to_compact(as_str(&raw)?)?;
     let raw = raw.as_str();
 
@@ -1106,18 +1178,30 @@ async fn new_order(
     // `profile_name` accepted underneath it; both present and disagreeing
     // is `malformed` — the request would otherwise silently order under
     // whichever one wins). The profile must be the tenant's.
-    let profile_name = match (body.profile.as_deref(), body.profile_name.as_deref()) {
+    let member = match (body.profile.as_deref(), body.profile_name.as_deref()) {
         (Some(a), Some(b)) if a != b => {
             return Err(AcmeProblem::malformed(
                 "the profile and profile_name members carry different profiles; \
                  send exactly one",
             ));
         }
-        (Some(a), _) => a,
-        (None, Some(b)) => b,
+        (Some(a), _) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    // A lane URL fixes the profile; a member naming another one is refused
+    // rather than silently overridden.
+    let profile_name = match (lane.as_deref(), member) {
+        (Some(lane), Some(member)) if lane != member => {
+            return Err(AcmeProblem::malformed(
+                "the profile member conflicts with the lane this order was posted to",
+            ));
+        }
+        (Some(lane), _) => lane,
+        (None, Some(member)) => member,
         (None, None) => DEFAULT_ORDER_PROFILE,
     };
-    ProfileRepo::new()
+    let ordered_profile = ProfileRepo::new()
         .get_by_name(&state.pool, tenant.id, profile_name)
         .await?
         .ok_or_else(|| {
@@ -1125,6 +1209,11 @@ async fn new_order(
                 "the profile {profile_name:?} does not exist in this tenant"
             ))
         })?;
+    if !ordered_profile.active {
+        return Err(AcmeProblem::malformed(format!(
+            "the profile {profile_name:?} is inactive and takes no new orders"
+        )));
+    }
 
     let not_before = rfc3339_member(&body.not_before, "notBefore")?;
     let not_after = rfc3339_member(&body.not_after, "notAfter")?;
@@ -3216,7 +3305,9 @@ impl From<ApiError> for AcmeProblem {
                 AcmeProblem::unauthorized(m)
             }
             ApiError::NotFound(m) => AcmeProblem::not_found(m),
-            ApiError::Conflict(m) | ApiError::Internal(m) => AcmeProblem::internal(m),
+            ApiError::Conflict(m) | ApiError::Internal(m) | ApiError::KeygenBusy(m) => {
+                AcmeProblem::internal(m)
+            }
             ApiError::RateLimited(_) => AcmeProblem {
                 status: StatusCode::TOO_MANY_REQUESTS,
                 type_urn: URN_RATE_LIMITED,
@@ -3554,6 +3645,50 @@ pub fn rest_router() -> Router<AppState> {
         .route("/accounts/{id}", get(rest_get_account))
         .route("/accounts/{id}/deactivate", post(rest_deactivate_account))
         .route("/orders", get(rest_list_orders))
+        .route("/lanes", get(rest_list_lanes))
+}
+
+/// One lane (an ACTIVE profile's own directory) as the operator view
+/// prints it. `directory_url` is absolute only when `WARDSTONE_PUBLIC_URL`
+/// is configured (the Host header is never consulted); the path is
+/// always present.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct AcmeLaneResponse {
+    pub profile_name: String,
+    pub directory_path: String,
+    pub directory_url: Option<String>,
+}
+
+/// `GET /api/v1/acme/lanes` — `read_acme`. One entry per active profile
+/// of the actor's own tenant.
+async fn rest_list_lanes(
+    auth: AuthActor,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<AcmeLaneResponse>>, ApiError> {
+    auth.require(Capability::ReadAcme).map_err(ApiError::from)?;
+    let tenant = TenantRepo::new()
+        .get_by_id(&state.pool, auth.tenant_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("tenant not found".to_string()))?;
+    let base = public_base(&state).ok();
+    let profiles = ProfileRepo::new()
+        .list_by_tenant(&state.pool, auth.tenant_id, 0, 500)
+        .await?;
+    Ok(Json(
+        profiles
+            .into_iter()
+            .filter(|profile| profile.active)
+            .map(|profile| {
+                let path = format!("/acme/{}/{}/directory", tenant.name, profile.name);
+                AcmeLaneResponse {
+                    directory_url: base.as_ref().map(|base| format!("{base}{path}")),
+                    directory_path: path,
+                    profile_name: profile.name,
+                }
+            })
+            .collect(),
+    ))
 }
 
 /// One ACME account as the operator list answers it: the display-relevant
@@ -3824,4 +3959,83 @@ async fn rest_list_orders(
         ));
     };
     Ok(Json(orders.iter().map(AcmeOrderResponse::from).collect()))
+}
+
+/// The algorithm policy for a NEW account key (`ws-acme` stays free of
+/// `ws-core`, so the registry check is made here at the route boundary):
+/// the JWK's family and size are judged for [`Purpose::AcmeJws`]; a refusal
+/// is RFC 8555 §6.7's `badPublicKey`. The `alg` pin itself stays in
+/// `ws_acme` (RS256/ES256/ES384/EdDSA).
+fn account_key_policy(jwk: &Value) -> Result<(), AcmeProblem> {
+    use ws_core::policy::{evaluate, rsa_bits_verdict, Algorithm, Purpose, Verdict};
+    let member = |name: &str| jwk.get(name).and_then(Value::as_str).unwrap_or("");
+    let verdict = match member("kty") {
+        "RSA" => {
+            let n = URL_SAFE_NO_PAD.decode(member("n")).map_err(|_| {
+                AcmeProblem::malformed("the account key's modulus is not base64url")
+            })?;
+            let significant: Vec<u8> = n.iter().copied().skip_while(|b| *b == 0).collect();
+            let bits = match significant.first() {
+                Some(first) => significant.len() * 8 - first.leading_zeros() as usize,
+                None => 0,
+            };
+            rsa_bits_verdict(bits)
+        }
+        "EC" => match member("crv") {
+            "P-256" => evaluate(Algorithm::Key("ecdsa-p256"), Purpose::AcmeJws),
+            "P-384" => evaluate(Algorithm::Key("ecdsa-p384"), Purpose::AcmeJws),
+            other => evaluate(Algorithm::Key(other), Purpose::AcmeJws),
+        },
+        "OKP" => match member("crv") {
+            "Ed25519" => evaluate(Algorithm::Key("ed25519"), Purpose::AcmeJws),
+            other => evaluate(Algorithm::Key(other), Purpose::AcmeJws),
+        },
+        other => evaluate(Algorithm::Key(other), Purpose::AcmeJws),
+    };
+    match verdict {
+        Verdict::Refused(refusal) => Err(AcmeProblem {
+            status: StatusCode::BAD_REQUEST,
+            type_urn: "urn:ietf:params:acme:error:badPublicKey",
+            detail: format!("{}: {}", refusal.code, refusal.reason),
+            tos_link: None,
+            location: None,
+        }),
+        Verdict::Allowed | Verdict::AllowedWithStatus(_) => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod account_key_policy_tests {
+    use super::*;
+
+    fn rsa_jwk(bits: usize) -> Value {
+        let mut n = vec![0xffu8; bits / 8];
+        n[0] = 0x80;
+        json!({"kty": "RSA", "e": "AQAB", "n": URL_SAFE_NO_PAD.encode(n)})
+    }
+
+    #[test]
+    fn an_rsa_1024_account_jwk_is_refused() {
+        let problem = account_key_policy(&rsa_jwk(1024)).unwrap_err();
+        assert_eq!(problem.type_urn, "urn:ietf:params:acme:error:badPublicKey");
+        assert!(
+            problem.detail.contains("rsa_below_floor"),
+            "{}",
+            problem.detail
+        );
+    }
+
+    #[test]
+    fn good_account_keys_pass() {
+        assert!(account_key_policy(&rsa_jwk(2048)).is_ok());
+        assert!(account_key_policy(&rsa_jwk(4096)).is_ok());
+        assert!(account_key_policy(&json!({"kty":"EC","crv":"P-256"})).is_ok());
+        assert!(account_key_policy(&json!({"kty":"EC","crv":"P-384"})).is_ok());
+        assert!(account_key_policy(&json!({"kty":"OKP","crv":"Ed25519"})).is_ok());
+    }
+
+    #[test]
+    fn an_unregistered_curve_is_refused() {
+        assert!(account_key_policy(&json!({"kty":"EC","crv":"P-521"})).is_err());
+    }
 }

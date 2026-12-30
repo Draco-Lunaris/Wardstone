@@ -75,6 +75,12 @@ pub enum ApiError {
     /// Too many requests (429).
     #[error("{0}")]
     RateLimited(String),
+    /// Every server-side key-generation permit is taken (503, code
+    /// `keygen_busy`, with a `Retry-After`): large-RSA generation is
+    /// seconds of CPU, so the number running at once is bounded and a
+    /// request past the bound is refused instead of queued.
+    #[error("{0}")]
+    KeygenBusy(String),
     /// An internal failure the client cannot fix (500). The message is
     /// static and never carries credentials.
     #[error("{0}")]
@@ -117,6 +123,18 @@ impl ApiError {
         }
     }
 
+    /// A policy-engine verdict as a result: a refusal is 400 carrying the
+    /// engine's stable code and reason; anything else is `Ok`.
+    pub fn from_verdict(verdict: ws_core::policy::Verdict) -> Result<(), ApiError> {
+        match verdict {
+            ws_core::policy::Verdict::Refused(refusal) => Err(ApiError::BadRequest {
+                code: refusal.code,
+                message: refusal.reason,
+            }),
+            _ => Ok(()),
+        }
+    }
+
     /// The machine code this error renders in its JSON body.
     fn code(&self) -> &'static str {
         match self {
@@ -127,6 +145,7 @@ impl ApiError {
             ApiError::NotFound(_) => "not_found",
             ApiError::Conflict(_) => "conflict",
             ApiError::RateLimited(_) => "rate_limited",
+            ApiError::KeygenBusy(_) => "keygen_busy",
             ApiError::Internal(_) => "internal",
         }
     }
@@ -141,6 +160,7 @@ impl ApiError {
             ApiError::NotFound(_) => StatusCode::NOT_FOUND,
             ApiError::Conflict(_) => StatusCode::CONFLICT,
             ApiError::RateLimited(_) => StatusCode::TOO_MANY_REQUESTS,
+            ApiError::KeygenBusy(_) => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -155,6 +175,7 @@ impl ApiError {
             | ApiError::NotFound(m)
             | ApiError::Conflict(m)
             | ApiError::RateLimited(m)
+            | ApiError::KeygenBusy(m)
             | ApiError::Internal(m) => m.clone(),
         }
     }
@@ -169,7 +190,14 @@ impl IntoResponse for ApiError {
                 message: self.message(),
             },
         };
-        (status, Json(body)).into_response()
+        let mut response = (status, Json(body)).into_response();
+        if matches!(self, ApiError::KeygenBusy(_)) {
+            response.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from_static("5"),
+            );
+        }
+        response
     }
 }
 
@@ -241,6 +269,13 @@ impl From<CaError> for ApiError {
         match err {
             CaError::X509(message) => ApiError::bad_request(message),
             CaError::UnsupportedKeyType(message) => ApiError::bad_request(message),
+            // The policy engine's refusal: 400 carrying the engine's own
+            // stable code (`rsa_below_floor`, `broken_signature_algorithm`,
+            // ...) so a client can branch on it.
+            CaError::PolicyRefused { code, reason } => ApiError::BadRequest {
+                code,
+                message: reason,
+            },
             other => ApiError::Internal(format!("certificate authority error: {other}")),
         }
     }

@@ -29,6 +29,10 @@ pub struct ProfileModel {
     pub current_revision_id: Option<Uuid>,
     /// Row creation time.
     pub created_at: DateTime<Utc>,
+    /// False once the operator retires the profile's lane: new issuance
+    /// (manual, pull, ACME finalize) is refused, while certificates it
+    /// already issued still revoke and stay in the CRL.
+    pub active: bool,
 }
 
 /// One row of `profile_revisions`: one immutable published version of a
@@ -43,6 +47,14 @@ pub struct ProfileRevisionModel {
     pub id: Uuid,
     /// Owning profile (`profiles.id`, insert-time FK).
     pub profile_id: Uuid,
+    /// The profile's tenant, always derived from the profile row at
+    /// insert (never from the caller) so the issuing-CA FK can enforce
+    /// that a revision only names its own tenant's CA.
+    pub tenant_id: Uuid,
+    /// The CA that signs this revision's certificates (its lane). `None`
+    /// only for the display-only legacy rows; the built-in templates leave
+    /// it `None` and the caller fills it.
+    pub issuing_ca_id: Option<Uuid>,
     /// Monotonic revision number, unique per profile
     /// (`UNIQUE (profile_id, revision)`).
     pub revision: i32,
@@ -116,6 +128,8 @@ pub fn default_profiles(domain: &str, domain_cidrs: &[String]) -> Vec<ProfileRev
     let web_server_rsa = ProfileRevisionModel {
         id: Uuid::nil(),
         profile_id: Uuid::nil(),
+        tenant_id: Uuid::nil(),
+        issuing_ca_id: None,
         revision: 1,
         name: "web-server".to_string(),
         key_type: "rsa2048".to_string(),
@@ -166,6 +180,10 @@ mod tests {
         assert_eq!(rsa.eku, vec!["server_auth".to_string()]);
         assert_eq!(rsa.lifetime_days, 30);
         assert!(!rsa.is_legacy);
+        assert_eq!(
+            rsa.issuing_ca_id, None,
+            "a template names no CA until bound"
+        );
 
         let ecdsa = &profiles[1];
         assert_eq!(ecdsa.name, "web-server-ecdsa");

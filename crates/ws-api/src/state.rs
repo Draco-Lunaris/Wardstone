@@ -55,7 +55,16 @@ pub struct ApiConfig {
     /// The ACME (RFC 8555) surface config: the public URL base and the
     /// optional ToS URL — see [`AcmeConfig`].
     pub acme: AcmeConfig,
+    /// How many server-side RSA-3072+ key generations may run at once
+    /// (`WARDSTONE_KEYGEN_CONCURRENCY`, default [`DEFAULT_KEYGEN_CONCURRENCY`],
+    /// minimum 1). A request past the bound is refused with `503
+    /// keygen_busy`, never queued: large-RSA prime search is seconds of CPU
+    /// each and would otherwise starve the blocking pool.
+    pub keygen_concurrency: usize,
 }
+
+/// The default bound on concurrent large-RSA key generations.
+pub const DEFAULT_KEYGEN_CONCURRENCY: usize = 2;
 
 impl ApiConfig {
     /// Build the config with the setup values and no rate limit (the test
@@ -71,6 +80,7 @@ impl ApiConfig {
             admin_cidrs: Vec::new(),
             auth_rate_limit: None,
             acme: AcmeConfig::unconfigured(),
+            keygen_concurrency: DEFAULT_KEYGEN_CONCURRENCY,
         }
     }
 }
@@ -434,6 +444,10 @@ pub struct AppState {
     /// held in the arena. `Arc` so every route shares the one box — a
     /// copy would be a second plaintext of the key.
     secret_custody: Arc<SecretBox>,
+    /// The keygen guard: one permit per allowed concurrent RSA-3072+
+    /// generation (see [`ApiConfig::keygen_concurrency`]); taken through
+    /// [`AppState::keygen_permit`].
+    pub keygen: Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
@@ -452,6 +466,9 @@ impl AppState {
         secret_box: SecretBox,
     ) -> Self {
         let acme_accounts = AcmeAccountLimiter::new(config.acme.acme_account_limit);
+        let keygen = Arc::new(tokio::sync::Semaphore::new(
+            config.keygen_concurrency.max(1),
+        ));
         AppState {
             pool,
             jwt,
@@ -463,7 +480,33 @@ impl AppState {
             acme_accounts,
             key_custody: Arc::new(master),
             secret_custody: Arc::new(secret_box),
+            keygen,
         }
+    }
+
+    /// The keygen guard's permit for generating a `alg` key server-side:
+    /// `Ok(None)` for the cheap types (only RSA of 3072 bits and above is
+    /// gated — ECDSA, Ed25519 and RSA-2048 are milliseconds), `Ok(Some)`
+    /// while a permit is free (held until dropped — move it into the
+    /// blocking closure), and `ApiError::KeygenBusy` when none is.
+    pub fn keygen_permit(
+        &self,
+        alg: ws_core::algorithms::KeyAlg,
+    ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, crate::error::ApiError> {
+        use ws_core::algorithms::KeyKind;
+        let heavy = matches!(alg.entry().kind, KeyKind::Rsa { bits } if bits >= 3072);
+        if !heavy {
+            return Ok(None);
+        }
+        Arc::clone(&self.keygen)
+            .try_acquire_owned()
+            .map(Some)
+            .map_err(|_| {
+                crate::error::ApiError::KeygenBusy(
+                    "the server is generating its maximum number of large keys; retry shortly"
+                        .to_string(),
+                )
+            })
     }
 
     /// Whether this state serves a sealed volume: always true — the

@@ -177,7 +177,7 @@ pub struct CertificateModel {
     /// IP subject-alternative names (the `san_ips inet[]` column).
     pub san_ips: Vec<IpAddr>,
     /// Key algorithm as stored text. Leaf key algorithms are wider than
-    /// the CA [`crate::models::ca::KeyType`] enum (a leaf can be
+    /// the CA [`crate::algorithms::KeyAlg`] registry (a leaf can be
     /// `ecdsa-p256`), so this stays a string.
     pub key_type: String,
     /// Certificate validity start.

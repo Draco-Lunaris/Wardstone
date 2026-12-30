@@ -22,11 +22,11 @@ use chrono::{DateTime, Duration, Utc};
 use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
-use ws_ca::ca::KeyType;
 use ws_ca::crl::{build_crl, CrlReason, CrlSpec, RevocationEntry};
 use ws_ca::error::CaError;
 use ws_ca::keystore::KeyStore;
 use ws_ca::ocsp::{build_ocsp_response, OcspResponseSpec, OcspStatus};
+use ws_core::algorithms::KeyAlg;
 use ws_core::models::audit::{ActorType, AuditEntry, AuthMethod};
 use ws_core::models::ca::CaModel;
 use ws_core::models::certificate::CertificateModel;
@@ -517,13 +517,19 @@ async fn list_all_cas(pool: &PgPool) -> Result<Vec<CaModel>, WorkerError> {
     .fetch_all(pool)
     .await?;
 
-    rows.into_iter()
-        .map(|row| {
-            let key_type = row
-                .key_type
-                .parse::<KeyType>()
-                .map_err(|err| WorkerError::Config(format!("invalid CA key type: {err}")))?;
-            Ok(CaModel {
+    // A row whose key type this build does not know is skipped and logged:
+    // it must not stop every other CA's CRL/OCSP publication.
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            let key_type = match row.key_type.parse::<KeyAlg>() {
+                Ok(key_type) => key_type,
+                Err(err) => {
+                    tracing::error!(ca_id = %row.id, error = %err, "skipping a CA with an unregistered key type");
+                    return None;
+                }
+            };
+            Some(CaModel {
                 id: row.id,
                 tenant_id: row.tenant_id,
                 name: row.name,
@@ -538,7 +544,7 @@ async fn list_all_cas(pool: &PgPool) -> Result<Vec<CaModel>, WorkerError> {
                 created_at: row.created_at,
             })
         })
-        .collect()
+        .collect())
 }
 
 /// The number of a CA's revoked certificates that carry no revocation

@@ -10,9 +10,9 @@ rust-version.workspace = true
 # glue (axum-server).
 axum = { workspace = true }
 # The TLS listener itself: axum-server's tls-rustls support module over
-# the workspace's ring-backed rustls pin (see the workspace Cargo.toml:
-# default features of both rustls edges are OFF so aws-lc-rs never enters
-# the graph).
+# the workspace's rustls pin (see the workspace Cargo.toml: ring and
+# aws-lc-rs are both linked; the serving provider is chosen in ONE
+# function, `tls_provider::crypto_provider`).
 axum-server = { workspace = true }
 tokio-rustls = { workspace = true }
 # rustls types (ServerConfig, pki-types DER wrappers) for the TLS wiring.

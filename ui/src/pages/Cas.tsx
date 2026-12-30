@@ -10,9 +10,11 @@
 // Rows expand inline (one at a time); the CRL fetch runs on expand so an
 // operator paging the list never provokes N CRL requests.
 
-import { Fragment, useEffect, useState } from "react";
+import { Fragment, useEffect, useState, type FormEvent } from "react";
 
+import AlgorithmChip from "../components/AlgorithmChip";
 import { ApiError } from "../lib/api";
+import { createRootCa, PROFILE_KEY_TYPES } from "../lib/admin";
 import { useAuthState } from "../lib/auth";
 import {
   downloadText,
@@ -58,6 +60,9 @@ export default function Cas() {
   const [crlStates, setCrlStates] = useState<Record<string, CrlState>>({});
   const [chainBusyId, setChainBusyId] = useState<string | null>(null);
   const [chainError, setChainError] = useState<string | null>(null);
+  const [rootDraft, setRootDraft] = useState<{ name: string; subject: string; key_type: string } | null>(null);
+  const [rootError, setRootError] = useState<string | null>(null);
+  const [rootBusy, setRootBusy] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -74,6 +79,28 @@ export default function Cas() {
       cancelled = true;
     };
   }, []);
+
+  const onCreateRoot = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!rootDraft || rootBusy) return;
+    const name = rootDraft.name.trim();
+    const subject = rootDraft.subject.trim();
+    if (!name || !subject) {
+      setRootError("a name and a subject common name are required");
+      return;
+    }
+    setRootBusy(true);
+    setRootError(null);
+    try {
+      await createRootCa({ name, subject, key_type: rootDraft.key_type, is_root: true });
+      setRootDraft(null);
+      setCas(await fetchCas());
+    } catch (caught) {
+      setRootError(caught instanceof ApiError ? caught.message : String(caught));
+    } finally {
+      setRootBusy(false);
+    }
+  };
 
   const parentNameOf = (id: string | null): string | null => {
     if (!id) {
@@ -150,9 +177,66 @@ export default function Cas() {
         <h1>Certificate authorities</h1>
       </div>
 
+      {canManage && !rootDraft && (
+        <p className="detail-actions">
+          <button
+            type="button"
+            onClick={() => {
+              setRootError(null);
+              setRootDraft({ name: "", subject: "", key_type: "ecdsa-p256" });
+            }}
+          >
+            New root CA
+          </button>
+        </p>
+      )}
+      {canManage && rootDraft && (
+        <div className="subpanel">
+          <h3>New root CA</h3>
+          <form onSubmit={onCreateRoot} aria-label="Create root CA">
+            <label htmlFor="root-name">Name</label>
+            <input
+              id="root-name"
+              value={rootDraft.name}
+              onChange={(event) => setRootDraft({ ...rootDraft, name: event.target.value })}
+            />
+            <label htmlFor="root-subject">Subject common name</label>
+            <input
+              id="root-subject"
+              value={rootDraft.subject}
+              onChange={(event) => setRootDraft({ ...rootDraft, subject: event.target.value })}
+            />
+            <label htmlFor="root-key-type">Key type</label>
+            <select
+              id="root-key-type"
+              value={rootDraft.key_type}
+              onChange={(event) => setRootDraft({ ...rootDraft, key_type: event.target.value })}
+            >
+              {PROFILE_KEY_TYPES.map((value) => (
+                <option key={value} value={value}>
+                  {value}
+                </option>
+              ))}
+            </select>
+            {rootError && (
+              <p className="error-panel" role="alert">
+                {rootError}
+              </p>
+            )}
+            <div className="dialog-actions">
+              <button type="button" onClick={() => setRootDraft(null)} disabled={rootBusy}>
+                Cancel
+              </button>
+              <button type="submit" disabled={rootBusy}>
+                {rootBusy ? "Creating…" : "Create root CA"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
       {canManage && (
         <p className="muted">
-          CA creation and key export run through the API (capabilities manage_cas and
+          Sub-CA creation and key export run through the API (capabilities manage_cas and
           export_ca_keys).
         </p>
       )}
@@ -190,7 +274,9 @@ export default function Cas() {
                       {ca.is_root ? "root" : "intermediate"}
                     </span>
                   </td>
-                  <td>{ca.key_type}</td>
+                  <td>
+                    <AlgorithmChip id={ca.key_type} />
+                  </td>
                   <td>{formatDate(ca.not_after)}</td>
                   <td>
                     <button
@@ -253,6 +339,11 @@ function CaDetails({
   const aia = parseAiaUris(ca.cert_pem);
   return (
     <div className="subpanel">
+      {ca.advisory && (
+        <p className="error-panel" role="note">
+          {ca.advisory}
+        </p>
+      )}
       <dl className="detail-grid">
         <dt>Subject</dt>
         <dd>{ca.subject}</dd>

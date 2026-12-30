@@ -9,9 +9,10 @@ pub mod keystore;
 pub mod leafkey;
 pub mod ocsp;
 pub mod serial;
+pub mod sigalg;
 
-/// Re-export of [`ws_core::models::ca::KeyType`] so downstream crates can
-/// consume the key-type enum through `ws-ca` alone (the dependency edge is
-/// ws-ca → ws-core, never the reverse). The same type is also available at
-/// [`ws_ca::ca::KeyType`].
-pub use ca::KeyType;
+/// Re-export of [`ws_core::algorithms::KeyAlg`] so downstream crates can
+/// consume the key-algorithm enum through `ws-ca` alone (the dependency
+/// edge is ws-ca → ws-core, never the reverse). The same type is also
+/// available at [`ws_ca::ca::KeyAlg`].
+pub use ca::KeyAlg;

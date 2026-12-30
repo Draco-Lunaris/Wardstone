@@ -107,6 +107,42 @@ afterEach(() => {
 });
 
 describe("Acme", () => {
+
+  it("lists the lane directory URL for each active profile", async () => {
+    session.capabilities = ["read_acme"];
+    stubSequences([
+      ["GET /api/v1/acme/accounts?page=0&page_size=25", [jsonResponse(200, [])]],
+      [
+        "GET /api/v1/acme/lanes",
+        [
+          jsonResponse(200, [
+            {
+              profile_name: "web-server",
+              directory_path: "/acme/home/web-server/directory",
+              directory_url: "https://ca.example/acme/home/web-server/directory",
+            },
+            {
+              profile_name: "legacy-rsa",
+              directory_path: "/acme/home/legacy-rsa/directory",
+              directory_url: null,
+            },
+          ]),
+        ],
+      ],
+    ]);
+
+    render(
+      <MemoryRouter>
+        <Acme />
+      </MemoryRouter>,
+    );
+
+    expect(
+      await screen.findByText("https://ca.example/acme/home/web-server/directory"),
+    ).toBeTruthy();
+    // Unconfigured public URL: the path is shown instead of an invented host.
+    expect(screen.getByText("/acme/home/legacy-rsa/directory")).toBeTruthy();
+  });
   it("lists accounts with status badges and their precomputed order counts", async () => {
     session.capabilities = ["read_acme"];
     stubSequences([

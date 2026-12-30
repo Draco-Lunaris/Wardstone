@@ -27,6 +27,7 @@ struct ProfileRow {
     description: Option<String>,
     current_revision_id: Option<Uuid>,
     created_at: DateTime<Utc>,
+    active: bool,
 }
 
 impl From<ProfileRow> for ProfileModel {
@@ -38,6 +39,7 @@ impl From<ProfileRow> for ProfileModel {
             description: row.description,
             current_revision_id: row.current_revision_id,
             created_at: row.created_at,
+            active: row.active,
         }
     }
 }
@@ -47,6 +49,8 @@ impl From<ProfileRow> for ProfileModel {
 struct RevisionRow {
     id: Uuid,
     profile_id: Uuid,
+    tenant_id: Uuid,
+    issuing_ca_id: Option<Uuid>,
     revision: i32,
     name: String,
     key_type: String,
@@ -64,6 +68,8 @@ impl From<RevisionRow> for ProfileRevisionModel {
         ProfileRevisionModel {
             id: row.id,
             profile_id: row.profile_id,
+            tenant_id: row.tenant_id,
+            issuing_ca_id: row.issuing_ca_id,
             revision: row.revision,
             name: row.name,
             key_type: row.key_type,
@@ -79,9 +85,12 @@ impl From<RevisionRow> for ProfileRevisionModel {
 }
 
 const PROFILE_COLUMNS: &str =
-    "SELECT id, tenant_id, name, description, current_revision_id, created_at FROM profiles";
-const REVISION_COLUMNS: &str = "SELECT id, profile_id, revision, name, key_type, key_usages, \
-     eku, lifetime_days, san_patterns, is_legacy, created_at, actor_id FROM profile_revisions";
+    "SELECT id, tenant_id, name, description, current_revision_id, created_at, active \
+     FROM profiles";
+const REVISION_COLUMNS: &str =
+    "SELECT id, profile_id, tenant_id, issuing_ca_id, revision, name, key_type, \
+     key_usages, eku, lifetime_days, san_patterns, is_legacy, created_at, actor_id \
+     FROM profile_revisions";
 
 impl ProfileRepo {
     /// Build the (stateless) repository.
@@ -111,7 +120,7 @@ impl ProfileRepo {
     ) -> Result<(), CoreError> {
         sqlx::query(
             "INSERT INTO profiles (id, tenant_id, name, description, current_revision_id, \
-             created_at) VALUES ($1, $2, $3, $4, $5, $6)",
+             created_at, active) VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
         .bind(p.id)
         .bind(p.tenant_id)
@@ -119,6 +128,7 @@ impl ProfileRepo {
         .bind(&p.description)
         .bind(p.current_revision_id)
         .bind(p.created_at)
+        .bind(p.active)
         .execute(executor)
         .await
         .map_err(map_unique)?;
@@ -134,13 +144,20 @@ impl ProfileRepo {
         executor: impl PgExecutor<'_>,
         r: &ProfileRevisionModel,
     ) -> Result<(), CoreError> {
-        sqlx::query(
-            "INSERT INTO profile_revisions (id, profile_id, revision, name, key_type, \
-             key_usages, eku, lifetime_days, san_patterns, is_legacy, created_at, actor_id) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+        let result = sqlx::query(
+            // `tenant_id` is read from the profile row, never from the
+            // caller's model: a revision cannot be attributed to a tenant
+            // other than its profile's. A missing profile inserts nothing
+            // (zero rows), reported as the FK violation it is.
+            "INSERT INTO profile_revisions (id, profile_id, tenant_id, issuing_ca_id, revision, \
+             name, key_type, key_usages, eku, lifetime_days, san_patterns, is_legacy, \
+             created_at, actor_id) \
+             SELECT $1, p.id, p.tenant_id, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13 \
+             FROM profiles p WHERE p.id = $2",
         )
         .bind(r.id)
         .bind(r.profile_id)
+        .bind(r.issuing_ca_id)
         .bind(r.revision)
         .bind(&r.name)
         .bind(&r.key_type)
@@ -154,6 +171,38 @@ impl ProfileRepo {
         .execute(executor)
         .await
         .map_err(map_unique)?;
+        if result.rows_affected() == 0 {
+            return Err(CoreError::Config(format!(
+                "profile {} does not exist; its revision was not inserted",
+                r.profile_id
+            )));
+        }
+        Ok(())
+    }
+
+    /// Retire (`active = false`) or re-enable a profile's lane, scoped to
+    /// `tenant_id`: another tenant's profile id updates nothing and is a
+    /// typed [`CoreError::Config`] (the route maps it to the same 404 a
+    /// missing profile gets). Existing certificates are untouched.
+    pub async fn set_active(
+        &self,
+        executor: impl PgExecutor<'_>,
+        tenant_id: Uuid,
+        profile_id: Uuid,
+        active: bool,
+    ) -> Result<(), CoreError> {
+        let result =
+            sqlx::query("UPDATE profiles SET active = $3 WHERE id = $2 AND tenant_id = $1")
+                .bind(tenant_id)
+                .bind(profile_id)
+                .bind(active)
+                .execute(executor)
+                .await?;
+        if result.rows_affected() == 0 {
+            return Err(CoreError::Config(format!(
+                "profile {profile_id} not found in this tenant"
+            )));
+        }
         Ok(())
     }
 
@@ -217,8 +266,8 @@ impl ProfileRepo {
         let row: Option<RevisionRow> = sqlx::query_as(
             // Qualified columns: the JOIN's second table (profiles) makes
             // the unqualified revision column list ambiguous.
-            "SELECT r.id, r.profile_id, r.revision, r.name, r.key_type, r.key_usages, \
-             r.eku, r.lifetime_days, r.san_patterns, r.is_legacy, r.created_at, r.actor_id \
+            "SELECT r.id, r.profile_id, r.tenant_id, r.issuing_ca_id, r.revision, r.name, \
+             r.key_type, r.key_usages, r.eku, r.lifetime_days, r.san_patterns, r.is_legacy, r.created_at, r.actor_id \
              FROM profile_revisions r JOIN profiles p ON p.current_revision_id = r.id \
              WHERE p.id = $1",
         )

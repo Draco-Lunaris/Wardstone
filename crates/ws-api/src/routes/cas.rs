@@ -22,7 +22,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use ws_ca::ca::{certificate_validity, create_root, create_sub_ca, CaLifetime, CaSpec, CreatedCa};
-use ws_core::models::ca::{CaModel, KeyType};
+use ws_core::algorithms::KeyAlg;
+use ws_core::models::ca::CaModel;
 use ws_core::models::rbac::Capability;
 use ws_core::repo::audit_repo::AuditRepo;
 use ws_core::repo::ca_repo::CaRepo;
@@ -70,6 +71,12 @@ pub struct CaResponse {
     pub is_root: bool,
     pub parent_id: Option<Uuid>,
     pub key_type: String,
+    /// The registry status of the CA key.
+    pub key_status: &'static str,
+    /// The weakest registry status along this CA's chain.
+    pub chain_weakest: &'static str,
+    /// Set when a deprecated key is certified past the NIST disallow year.
+    pub advisory: Option<String>,
     pub not_before: DateTime<Utc>,
     pub not_after: DateTime<Utc>,
     pub cert_pem: String,
@@ -77,7 +84,9 @@ pub struct CaResponse {
 }
 
 impl CaResponse {
-    fn of(ca: &CaModel) -> Self {
+    /// `chain` is every CA of the tenant (the weakest-status walk reads
+    /// the ancestors from it).
+    fn of(ca: &CaModel, chain: &[CaModel]) -> Self {
         CaResponse {
             id: ca.id,
             tenant_id: ca.tenant_id,
@@ -86,6 +95,9 @@ impl CaResponse {
             is_root: ca.is_root,
             parent_id: ca.parent_id,
             key_type: ca.key_type.as_str().to_string(),
+            key_status: crate::routes::algorithms::key_status(ca.key_type.as_str()),
+            chain_weakest: crate::routes::algorithms::chain_weakest(chain, Some(ca.id), None),
+            advisory: crate::routes::algorithms::advisory(ca),
             not_before: ca.not_before,
             not_after: ca.not_after,
             cert_pem: ca.cert_pem.clone(),
@@ -112,9 +124,13 @@ async fn create_ca(
     if subject.is_empty() {
         return Err(ApiError::bad_request("a CA subject is required"));
     }
+    ApiError::from_verdict(ws_core::policy::evaluate(
+        ws_core::policy::Algorithm::Key(&body.key_type),
+        ws_core::policy::Purpose::CaKey,
+    ))?;
     let key_type = body
         .key_type
-        .parse::<KeyType>()
+        .parse::<KeyAlg>()
         .map_err(|_| ApiError::bad_request(format!("unknown CA key type {:?}", body.key_type)))?;
 
     // A sub-CA names its parent, which must exist in this tenant; a root
@@ -151,7 +167,11 @@ async fn create_ca(
     // custody on a sealed instance); for a sub-CA the engine unwraps the
     // parent's key inside `create_sub_ca`, per use.
     let keystore = state.keystore()?;
+    // The keygen guard: a large-RSA CA mint takes a permit that rides into
+    // the blocking closure; none free is a 503 `keygen_busy`, not a queue.
+    let permit = state.keygen_permit(key_type)?;
     let created = tokio::task::spawn_blocking(move || -> Result<CreatedCa, ApiError> {
+        let _permit = permit;
         let mut keystore = keystore;
         let created = match &parent {
             Some(parent) => create_sub_ca(&parent.cert_pem, &parent.id, &spec, &mut keystore),
@@ -205,7 +225,10 @@ async fn create_ca(
         .await?;
     tx.commit().await?;
 
-    Ok((StatusCode::CREATED, Json(CaResponse::of(&ca))))
+    let chain = CaRepo::new()
+        .list_by_tenant(&state.pool, auth.tenant_id)
+        .await?;
+    Ok((StatusCode::CREATED, Json(CaResponse::of(&ca, &chain))))
 }
 
 /// `GET /api/v1/cas` — `read_cas`.
@@ -214,12 +237,10 @@ async fn list_cas(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<CaResponse>>, ApiError> {
     auth.require(Capability::ReadCas).map_err(ApiError::from)?;
-    let cas = CaRepo::new()
+    let all = CaRepo::new()
         .list_by_tenant(&state.pool, auth.tenant_id)
-        .await?
-        .iter()
-        .map(CaResponse::of)
-        .collect();
+        .await?;
+    let cas = all.iter().map(|ca| CaResponse::of(ca, &all)).collect();
     Ok(Json(cas))
 }
 

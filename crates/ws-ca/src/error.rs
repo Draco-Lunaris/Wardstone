@@ -59,6 +59,12 @@ pub enum CaError {
     /// The requested key type is not supported by this build.
     #[error("unsupported key type: {0}")]
     UnsupportedKeyType(String),
+    /// The algorithm policy engine refused the operation. `code` is the
+    /// stable machine code (`rsa_below_floor`, `broken_signature_algorithm`,
+    /// `unregistered_algorithm`, ...) and `reason` the operator text; neither
+    /// carries key material.
+    #[error("refused by algorithm policy ({code}): {reason}")]
+    PolicyRefused { code: &'static str, reason: String },
     /// A database operation failed (connection, query, or decode).
     #[error("database error: {0}")]
     Db(#[from] sqlx::Error),

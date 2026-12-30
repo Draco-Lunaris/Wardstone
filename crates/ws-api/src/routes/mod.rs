@@ -9,6 +9,7 @@
 //! `ConnectInfo` the peer-IP key extractor needs does not exist there).
 
 pub mod acme;
+pub mod algorithms;
 pub mod audit;
 pub mod auth;
 pub mod cas;
@@ -45,6 +46,7 @@ use crate::state::AppState;
 pub fn router(state: AppState) -> Router {
     let api_v1 = Router::new()
         .nest("/auth", auth::router(&state))
+        .nest("/algorithms", algorithms::router())
         .nest("/certificates", certificates::router())
         .nest("/profiles", profiles::router())
         .nest("/cas", cas::router())

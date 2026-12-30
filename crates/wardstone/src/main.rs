@@ -34,7 +34,7 @@ use std::path::PathBuf;
 
 use tracing_subscriber::EnvFilter;
 use ws_ca::error::CaError;
-use ws_ca::leafkey::LeafKeyType;
+use ws_core::algorithms::KeyAlg;
 use ws_core::error::CoreError;
 use ws_core::models::certificate::{CertStatus, CertificateModel};
 use ws_secmem::SecretBuf;
@@ -149,6 +149,10 @@ struct BootConfig {
     /// accounts (fix round 1 decoupling). The `ui` mode ignores this
     /// field like the other ACME envs.
     acme_account_limit: Option<ws_api::AuthRateLimit>,
+    /// How many server-side RSA-3072+ key generations may run at once
+    /// (`WARDSTONE_KEYGEN_CONCURRENCY`, `api` only; default 2, minimum 1 —
+    /// a non-number or zero fails the boot loudly).
+    keygen_concurrency: usize,
 }
 
 /// Variables whose absence is fatal, with their roles — listed together
@@ -378,6 +382,8 @@ limiter stays on)\n\
 surface (api; unset degrades the ACME routes to serverInternal problems)\n\
          \x20 WARDSTONE_ACME_TOS_URL     the terms-of-service URL the ACME \
 directory links (api; optional — unset means no ToS flow)\n\
+         \x20 WARDSTONE_KEYGEN_CONCURRENCY how many RSA-3072+ key generations \
+may run at once (api; default 2, minimum 1 — more get 503 keygen_busy)\n\
          \x20 WARDSTONE_ACME_ACCOUNT_LIMIT_DISABLED\n\
          \x20                            `true` disables the ACME per-account \
 rate limiter (api; `1`/`true` only — anything else fails the boot. Its \
@@ -444,6 +450,7 @@ fn config_from(
     // contract as the auth one, parsed in BOTH modes (api consumes it;
     // ui ignores the field, like the other ACME envs).
     let acme_account_limit = acme_account_limit_from(&lookup)?;
+    let keygen_concurrency = keygen_concurrency_from(&lookup)?;
     // The web limiter: parsed (and validated) ONLY in ui mode, from the
     // same rate envs, unconditionally — the disable switch above is the
     // API's machinery and never unlimits the UI's own /auth/ui limiter.
@@ -472,7 +479,24 @@ fn config_from(
         public_url: lookup("WARDSTONE_PUBLIC_URL"),
         acme_tos_url: lookup("WARDSTONE_ACME_TOS_URL"),
         acme_account_limit,
+        keygen_concurrency,
     })
+}
+
+/// The large-RSA keygen bound: `WARDSTONE_KEYGEN_CONCURRENCY` (default
+/// [`ws_api::DEFAULT_KEYGEN_CONCURRENCY`]). A non-number or zero is a typed
+/// boot error — zero would refuse every RSA-3072+ generation forever, a
+/// silent outage, so it fails loudly instead.
+fn keygen_concurrency_from(lookup: &impl Fn(&str) -> Option<String>) -> Result<usize, BootError> {
+    match lookup("WARDSTONE_KEYGEN_CONCURRENCY") {
+        None => Ok(ws_api::DEFAULT_KEYGEN_CONCURRENCY),
+        Some(value) => match value.trim().parse::<usize>() {
+            Ok(n) if n >= 1 => Ok(n),
+            _ => Err(BootError::Config(format!(
+                "WARDSTONE_KEYGEN_CONCURRENCY needs a positive whole number; got {value:?}"
+            ))),
+        },
+    }
 }
 
 /// The public auth routes' rate limit: `Some` unless truthy
@@ -618,10 +642,7 @@ async fn run_ui_sealed(cfg: BootConfig, db_mode: ws_core::db::DbMode) -> Result<
     // copy), and the ONE resolver serves the sealed certificate now and
     // the CA-issued leaf after the unlock: the swap IS the reload.
     let resolver = std::sync::Arc::new(SwapResolver::new());
-    resolver.swap_pem(
-        &sealed_pem,
-        ArenaKey::new(sealed_key, LeafKeyType::EcdsaP256),
-    )?;
+    resolver.swap_pem(&sealed_pem, ArenaKey::new(sealed_key, KeyAlg::EcdsaP256))?;
     let reload_handle = resolver.clone();
 
     // The torn-state exit channel: a build that resolves the tenant and
@@ -894,7 +915,7 @@ fn unlocked_web_build(
                         // The row's key_type names the algorithm the key
                         // was minted as; the resolver's signer rebuilds
                         // exactly that backend for every signature.
-                        let kind = LeafKeyType::from_str(&leaf_row.key_type).ok_or_else(|| {
+                        let kind = KeyAlg::from_id(&leaf_row.key_type).ok_or_else(|| {
                             err(format!(
                                 "the serving leaf row pins an unusable key type {:?}",
                                 leaf_row.key_type
@@ -1012,7 +1033,7 @@ async fn run_ui(cfg: BootConfig) -> Result<(), BootError> {
     // place (the resume contract — the swap IS the reload).
     let (cert_pem, key_der, fingerprint) = ws_web::setup::tls::first_run_certificate(&hostname)?;
     let resolver = std::sync::Arc::new(SwapResolver::new());
-    resolver.swap_pem(&cert_pem, ArenaKey::new(key_der, LeafKeyType::EcdsaP256))?;
+    resolver.swap_pem(&cert_pem, ArenaKey::new(key_der, KeyAlg::EcdsaP256))?;
     tracing::info!(
         hostname = %hostname,
         fingerprint = %fingerprint,
@@ -1165,6 +1186,7 @@ fn api_config_from(cfg: &BootConfig) -> ws_api::ApiConfig {
             tos_url: cfg.acme_tos_url.clone(),
             acme_account_limit: cfg.acme_account_limit,
         },
+        keygen_concurrency: cfg.keygen_concurrency,
     }
 }
 
@@ -1993,6 +2015,29 @@ mod tests {
             cfg.auth_rate_limit.is_none() && cfg.acme_account_limit.is_some(),
             "the auth disable does not unlimit the ACME account limiter"
         );
+    }
+
+    #[test]
+    fn keygen_concurrency_parses_loudly() {
+        let cfg = config_from(BootMode::Api, table(&MINIMAL)).expect("minimal parses");
+        assert_eq!(cfg.keygen_concurrency, ws_api::DEFAULT_KEYGEN_CONCURRENCY);
+        let set = [
+            MINIMAL[0],
+            MINIMAL[1],
+            ("WARDSTONE_KEYGEN_CONCURRENCY", " 4 "),
+        ];
+        let cfg = config_from(BootMode::Api, table(&set)).expect("a count parses");
+        assert_eq!(cfg.keygen_concurrency, 4);
+        for bad in ["0", "-1", "two"] {
+            let env = [
+                MINIMAL[0],
+                MINIMAL[1],
+                ("WARDSTONE_KEYGEN_CONCURRENCY", bad),
+            ];
+            let err = config_from(BootMode::Api, table(&env))
+                .expect_err("a non-positive or junk value fails the boot");
+            assert!(err.to_string().contains("WARDSTONE_KEYGEN_CONCURRENCY"));
+        }
     }
 
     /// The tenant name the boot lookup and the setup flow agree on: the

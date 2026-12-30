@@ -44,6 +44,7 @@ use sqlx::pool::PoolConnection;
 use sqlx::PgPool;
 use tokio::sync::Mutex;
 
+use ws_core::algorithms::KeyAlg;
 use ws_core::db::connect;
 use ws_core::error::CoreError;
 use ws_core::models::acme::{
@@ -51,7 +52,7 @@ use ws_core::models::acme::{
     AcmeChallengeModel, AcmeChallengeStatus, AcmeChallengeType, AcmeOrderModel, AcmeOrderStatus,
 };
 use ws_core::models::audit::{ActorType, AuditEntry, AuthMethod};
-use ws_core::models::ca::{CaModel, KeyType};
+use ws_core::models::ca::CaModel;
 use ws_core::models::certificate::{CertStatus, CertificateFilter, CertificateModel};
 use ws_core::models::credential::{
     OidcConfigModel, OneShotTokenModel, RefreshTokenModel, ServiceIdentityModel,
@@ -289,7 +290,7 @@ async fn ca_insert_get_list_roundtrip() {
         subject: "CN=Wardstone Test Root CA".to_string(),
         is_root: true,
         parent_id: None,
-        key_type: KeyType::Ed25519,
+        key_type: KeyAlg::Ed25519,
         not_before: ts("2026-01-01T00:00:00Z"),
         not_after: ts("2027-01-01T00:00:00Z"),
         cert_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n".to_string(),
@@ -327,6 +328,73 @@ async fn ca_insert_get_list_roundtrip() {
         children.expect("children_of").is_empty(),
         "a root CA has no children"
     );
+}
+
+/// A `cas` row whose `key_type` text names no registry algorithm (a hand
+/// edit, or a row from a build that knew more) reads back as a TYPED error
+/// from `get` — never a panic, never a silent default — and is OMITTED from
+/// `list_by_tenant`, so one such row cannot take down every list that
+/// includes its tenant's other CAs.
+#[tokio::test]
+#[ignore = "requires a live Postgres; run with --include-ignored and DATABASE_URL set"]
+async fn a_cas_row_with_an_unknown_key_type_is_a_typed_error() {
+    let _db = lock_db().await;
+    let pool = connect(&database_url())
+        .await
+        .expect("connect should succeed and apply the embedded migrations");
+    let mut advisory = lock_advisory(&pool, ADVISORY_KEY).await;
+
+    sqlx::query("DELETE FROM cas WHERE tenant_id IN (SELECT id FROM tenants WHERE name = $1)")
+        .bind(CAS_TENANT)
+        .execute(&pool)
+        .await
+        .expect("sweep stale CA rows");
+    sqlx::query("DELETE FROM tenants WHERE name = $1")
+        .bind(CAS_TENANT)
+        .execute(&pool)
+        .await
+        .expect("sweep stale tenant");
+    let tenant = TenantRepo::new()
+        .insert(&pool, CAS_TENANT)
+        .await
+        .expect("insert test tenant for the CA row");
+
+    let mut model = cert_ca_model(tenant.id);
+    model.name = "unknown-key-type-ca".to_string();
+    let cas = CaRepo::new();
+    let inserted = cas.insert(&pool, &model).await;
+    let mut sibling = cert_ca_model(tenant.id);
+    sibling.name = "known-key-type-ca".to_string();
+    let sibling_inserted = cas.insert(&pool, &sibling).await;
+    let forced = sqlx::query("UPDATE cas SET key_type = 'rsa-1024-from-the-future' WHERE id = $1")
+        .bind(model.id)
+        .execute(&pool)
+        .await;
+    let get_ca = cas.get(&pool, model.id).await;
+    let list = cas.list_by_tenant(&pool, tenant.id).await;
+
+    sqlx::query("DELETE FROM cas WHERE tenant_id = $1")
+        .bind(tenant.id)
+        .execute(&pool)
+        .await
+        .expect("delete the CA row");
+    sqlx::query("DELETE FROM tenants WHERE id = $1")
+        .bind(tenant.id)
+        .execute(&pool)
+        .await
+        .expect("delete the test tenant");
+    release_advisory(&mut advisory, ADVISORY_KEY).await;
+
+    inserted.expect("insert the CA row");
+    sibling_inserted.expect("insert the sibling CA row");
+    forced.expect("force the unknown key type text");
+    assert!(get_ca.is_err(), "get must refuse an unknown key type");
+    let listed: Vec<_> = list
+        .expect("list must survive an unknown key type")
+        .into_iter()
+        .map(|ca| ca.name)
+        .collect();
+    assert_eq!(listed, vec!["known-key-type-ca".to_string()]);
 }
 
 /// Sweep any rows a previously crashed run of the certificate tests may have
@@ -374,7 +442,7 @@ fn cert_ca_model(tenant_id: uuid::Uuid) -> CaModel {
         subject: "CN=Wardstone Test Cert CA".to_string(),
         is_root: true,
         parent_id: None,
-        key_type: KeyType::Ed25519,
+        key_type: KeyAlg::Ed25519,
         not_before: ts("2026-01-01T00:00:00Z"),
         not_after: ts("2027-01-01T00:00:00Z"),
         cert_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n".to_string(),
@@ -1145,7 +1213,7 @@ async fn test_ocsp_response_roundtrip() {
         subject: "CN=Wardstone Test OCSP CA".to_string(),
         is_root: true,
         parent_id: None,
-        key_type: KeyType::Ed25519,
+        key_type: KeyAlg::Ed25519,
         not_before: ts("2026-01-01T00:00:00Z"),
         not_after: ts("2027-01-01T00:00:00Z"),
         cert_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n".to_string(),
@@ -1313,7 +1381,7 @@ async fn tenant_fk_rejects_mismatched_tenant_child_row() {
         subject: "CN=Wardstone Test Tenant-FK CA".to_string(),
         is_root: true,
         parent_id: None,
-        key_type: KeyType::Ed25519,
+        key_type: KeyAlg::Ed25519,
         not_before: ts("2026-01-01T00:00:00Z"),
         not_after: ts("2027-01-01T00:00:00Z"),
         cert_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n".to_string(),
@@ -1490,6 +1558,8 @@ async fn sweep_auth_rows(pool: &PgPool, tenant_name: &str) {
          (SELECT id FROM tenants WHERE name = $1)",
         "DELETE FROM profiles WHERE tenant_id IN \
          (SELECT id FROM tenants WHERE name = $1)",
+        "DELETE FROM cas WHERE tenant_id IN \
+         (SELECT id FROM tenants WHERE name = $1)",
         "DELETE FROM audit_log WHERE tenant_id IN \
          (SELECT id FROM tenants WHERE name = $1)",
         "DELETE FROM tenants WHERE name = $1",
@@ -1514,6 +1584,7 @@ async fn delete_auth_rows(pool: &PgPool, tenant_id: uuid::Uuid) {
         "DELETE FROM users WHERE tenant_id = $1",
         "DELETE FROM oidc_config WHERE tenant_id = $1",
         "DELETE FROM profiles WHERE tenant_id = $1",
+        "DELETE FROM cas WHERE tenant_id = $1",
         "DELETE FROM audit_log WHERE tenant_id = $1",
         "DELETE FROM tenants WHERE id = $1",
     ] {
@@ -1563,15 +1634,24 @@ fn profile_model(tenant_id: uuid::Uuid) -> ProfileModel {
         description: Some("TLS server profiles".to_string()),
         current_revision_id: None,
         created_at: ts("2026-06-15T12:30:00Z"),
+        active: true,
     }
 }
 
 /// One profile-revision fixture: the caller's revision number under the
-/// fixture profile, with the default-profile key usage set.
-fn profile_revision_model(profile_id: uuid::Uuid, revision: i32) -> ProfileRevisionModel {
+/// fixture profile, bound to the caller's issuing CA, with the
+/// default-profile key usage set.
+fn profile_revision_model(
+    tenant_id: uuid::Uuid,
+    profile_id: uuid::Uuid,
+    issuing_ca_id: uuid::Uuid,
+    revision: i32,
+) -> ProfileRevisionModel {
     ProfileRevisionModel {
         id: uuid::Uuid::new_v4(),
         profile_id,
+        tenant_id,
+        issuing_ca_id: Some(issuing_ca_id),
         revision,
         name: "web-server".to_string(),
         key_type: "rsa2048".to_string(),
@@ -1870,9 +1950,14 @@ async fn profile_revision_optimistic_concurrency() {
         .await
         .expect("insert test tenant for profile rows");
 
+    let ca = cert_ca_model(tenant.id);
+    CaRepo::new()
+        .insert(&pool, &ca)
+        .await
+        .expect("insert the issuing CA the revisions bind to");
     let profile = profile_model(tenant.id);
-    let rev1 = profile_revision_model(profile.id, 1);
-    let rev2 = profile_revision_model(profile.id, 2);
+    let rev1 = profile_revision_model(tenant.id, profile.id, ca.id, 1);
+    let rev2 = profile_revision_model(tenant.id, profile.id, ca.id, 2);
     let repo = ProfileRepo::new();
     let ins_profile = repo.insert_profile(&pool, &profile).await;
     let ins_rev1 = repo.insert_revision(&pool, &rev1).await;
@@ -2805,7 +2890,7 @@ fn acme_ca_model(tenant_id: uuid::Uuid) -> CaModel {
         subject: "CN=Wardstone Test ACME CA".to_string(),
         is_root: true,
         parent_id: None,
-        key_type: KeyType::Ed25519,
+        key_type: KeyAlg::Ed25519,
         not_before: ts("2026-01-01T00:00:00Z"),
         not_after: ts("2027-01-01T00:00:00Z"),
         cert_pem: "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n".to_string(),

@@ -52,11 +52,11 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 use rand::{rngs::SysRng, TryRng};
 use uuid::Uuid;
-use ws_ca::ca::{certificate_validity, create_root, CaLifetime, CaSpec, KeyType};
+use ws_ca::ca::{certificate_validity, create_root, CaLifetime, CaSpec, KeyAlg};
 use ws_ca::error::CaError;
 use ws_ca::issue::{sign_leaf_with, ExtKeyUsagePurpose, IssuedLeaf, LeafSpec, SanEntry};
 use ws_ca::keystore::KeyStore;
-use ws_ca::leafkey::{generate_leaf_key, LeafKeyType};
+use ws_ca::leafkey::generate_leaf_key;
 use ws_ca::serial::allocate_serial;
 use ws_core::crypto::{db_role_of, substitute_db_password, KeyEnvelope, PROD_KDF_PARAMS};
 use ws_core::db::DbMode;
@@ -271,7 +271,7 @@ pub struct SetupOutcome {
     /// (mirrors the certificate row's `key_type` string; the page's
     /// resolver swap pairs it with the key so the arena-backed signer
     /// rebuilds the right backend per signature).
-    pub leaf_key_kind: LeafKeyType,
+    pub leaf_key_kind: KeyAlg,
     /// The form's `server_hostname` — the leaf's SAN.
     pub hostname: String,
 }
@@ -555,7 +555,7 @@ pub async fn run_setup(
         // with a no-bypass error even after import). Generation is instant
         // like Ed25519's (no RSA prime search), and the signatures are
         // small and fast.
-        key_type: KeyType::EcdsaP256,
+        key_type: KeyAlg::EcdsaP256,
         lifetime: CaLifetime::Root,
     };
     let created = create_root(&spec, &mut keystore)?;
@@ -676,8 +676,13 @@ pub async fn run_setup(
             description: Some("created by the first-run setup".to_owned()),
             current_revision_id: None,
             created_at: Utc::now(),
+            active: true,
         };
-        let revision = template.template_for(profile_id, 1, Uuid::new_v4());
+        // Both defaults are bound to the root this setup just created —
+        // their lane (the CHECK constraint refuses an unbound revision).
+        let mut revision = template.template_for(profile_id, 1, Uuid::new_v4());
+        revision.tenant_id = tenant.id;
+        revision.issuing_ca_id = Some(root_ca.id);
         revision_ids.insert(template.name.clone(), (profile_id, revision.id));
         ProfileRepo::new()
             .insert_profile(&mut *tx, &profile)
@@ -767,7 +772,7 @@ pub async fn run_setup(
                 template.name
             ))
         })?;
-    let serial_key_type = LeafKeyType::from_str(&template.key_type).ok_or_else(|| {
+    let serial_key_type = KeyAlg::from_id(&template.key_type).ok_or_else(|| {
         CaError::X509(format!(
             "setup: the built-in web-server profile pins an unusable leaf key type {:?}",
             template.key_type

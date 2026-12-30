@@ -5,7 +5,7 @@
 //! keeps its key during `sign` is the module doc's custody contract).
 //!
 //! The suite exercises the REAL TLS stack: for every pinnable
-//! [`LeafKeyType`] it mints a self-signed certificate (ws-ca's own
+//! [`KeyAlg`] it mints a self-signed certificate (ws-ca's own
 //! `generate_leaf_key` — the same generation every serving leaf uses),
 //! serves it through [`ws_web::tls_signer::SwapResolver`] +
 //! [`ws_web::tls_signer::rustls_server_config`] on an ephemeral loopback
@@ -31,7 +31,8 @@ use std::time::Duration;
 use rustls::SignatureScheme;
 use sha2::Digest;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use ws_ca::leafkey::{generate_leaf_key, LeafKeyType, ALL_LEAF_KEY_TYPES};
+use ws_ca::leafkey::generate_leaf_key;
+use ws_core::algorithms::KeyAlg;
 use ws_web::tls_signer::{rustls_server_config, ArenaKey, SwapResolver};
 
 /// The SAN every minted test certificate carries (and the name the client
@@ -42,7 +43,7 @@ const TEST_NAME: &str = "localhost";
 /// PKCS#8 DER as a protected-arena reservation (the same RAM custody the
 /// serving leaves hold — Ruling 20's real global pool).
 fn mint_leaf(
-    kind: LeafKeyType,
+    kind: KeyAlg,
 ) -> (
     rustls::pki_types::CertificateDer<'static>,
     ws_secmem::SecretBuf,
@@ -224,7 +225,7 @@ fn fingerprint(cert: &rustls::pki_types::CertificateDer<'static>) -> String {
 /// whose per-signature key signs wrongly fails here, not in production.
 #[tokio::test]
 async fn each_leaf_key_type_completes_a_handshake() {
-    for kind in ALL_LEAF_KEY_TYPES {
+    for kind in KeyAlg::ALL {
         let (cert, key) = mint_leaf(*kind);
         let resolver = Arc::new(SwapResolver::new());
         resolver.swap(vec![cert.clone()], ArenaKey::new(key, *kind));
@@ -246,8 +247,8 @@ async fn each_leaf_key_type_completes_a_handshake() {
 /// fingerprint.
 #[tokio::test]
 async fn a_swap_takes_effect_for_the_next_handshake() {
-    let (cert_a, key_a) = mint_leaf(LeafKeyType::EcdsaP256);
-    let (cert_b, key_b) = mint_leaf(LeafKeyType::EcdsaP256);
+    let (cert_a, key_a) = mint_leaf(KeyAlg::EcdsaP256);
+    let (cert_b, key_b) = mint_leaf(KeyAlg::EcdsaP256);
     assert_ne!(
         fingerprint(&cert_a),
         fingerprint(&cert_b),
@@ -257,7 +258,7 @@ async fn a_swap_takes_effect_for_the_next_handshake() {
     let resolver = Arc::new(SwapResolver::new());
     resolver.swap(
         vec![cert_a.clone()],
-        ArenaKey::new(key_a, LeafKeyType::EcdsaP256),
+        ArenaKey::new(key_a, KeyAlg::EcdsaP256),
     );
     let addr =
         spawn_tls_server(rustls_server_config(resolver.clone()).expect("the server config builds"))
@@ -275,7 +276,7 @@ async fn a_swap_takes_effect_for_the_next_handshake() {
 
     resolver.swap(
         vec![cert_b.clone()],
-        ArenaKey::new(key_b, LeafKeyType::EcdsaP256),
+        ArenaKey::new(key_b, KeyAlg::EcdsaP256),
     );
     let seen_b = exchange_fingerprint(addr, &[cert_a.clone(), cert_b.clone()]).await;
     assert_eq!(
@@ -293,9 +294,9 @@ async fn a_swap_takes_effect_for_the_next_handshake() {
 /// PKCS#1 v1.5 signature verified client-side.
 #[tokio::test]
 async fn a_pkcs1_v15_arm_completes_a_tls_1_2_handshake() {
-    let (cert, key) = mint_leaf(LeafKeyType::Rsa2048);
+    let (cert, key) = mint_leaf(KeyAlg::Rsa2048);
     let resolver = Arc::new(SwapResolver::new());
-    resolver.swap(vec![cert.clone()], ArenaKey::new(key, LeafKeyType::Rsa2048));
+    resolver.swap(vec![cert.clone()], ArenaKey::new(key, KeyAlg::Rsa2048));
     let config =
         rustls_server_config(resolver).expect("the server config builds for the RSA arena key");
     let addr = spawn_tls_server(config).await;

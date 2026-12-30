@@ -1,0 +1,9 @@
+   Compiling ws-api v0.1.0 (/projects/Wardstone/Wardstone/.claude/worktrees/pqc-agility/crates/ws-api)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.54s
+     Running tests/api_test.rs (target/debug/deps/api_test-1ae2c73f123e3174)
+
+running 1 test
+test a_third_concurrent_keygen_gets_503_keygen_busy_while_health_stays_responsive ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out; finished in 24.53s
+

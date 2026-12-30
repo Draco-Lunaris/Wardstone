@@ -8,6 +8,7 @@
 import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 
+import AlgorithmChip from "../components/AlgorithmChip";
 import RevokeDialog from "../components/RevokeDialog";
 import { ApiError } from "../lib/api";
 import { useAuthState } from "../lib/auth";
@@ -127,7 +128,9 @@ export default function CertificateDetail() {
             <dt>Profile</dt>
             <dd>{cert.profile_name}</dd>
             <dt>Key type</dt>
-            <dd>{cert.key_type}</dd>
+            <dd>
+              <AlgorithmChip id={cert.key_type} />
+            </dd>
             <dt>Valid from</dt>
             <dd>{formatDateTime(cert.not_before)}</dd>
             <dt>Expires</dt>

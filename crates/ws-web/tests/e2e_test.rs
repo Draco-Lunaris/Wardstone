@@ -839,6 +839,12 @@ async fn setup_login_issue_revoke_and_service_identity_work_end_to_end() {
     );
 
     // -- 4. Create a profile through the API --------------------------------
+    // (bound to the setup root: a profile names its issuing CA)
+    let root_ca_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM cas WHERE is_root ORDER BY created_at LIMIT 1")
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("setup created the root CA");
     let response = post_json(
         &router,
         "/api/v1/profiles",
@@ -846,6 +852,7 @@ async fn setup_login_issue_revoke_and_service_identity_work_end_to_end() {
         json!({
             "name": "e2e-service",
             "description": "created by the e2e smoke test",
+            "issuing_ca_id": root_ca_id,
             "key_type": "ecdsa-p256",
             "key_usages": ["digital_signature", "key_encipherment"],
             "eku": ["server_auth"],

@@ -38,7 +38,7 @@ use std::sync::OnceLock;
 use sqlx::pool::PoolConnection;
 use sqlx::PgPool;
 use tokio::sync::Mutex;
-use ws_ca::ca::{create_root, CaLifetime, CaSpec, KeyType};
+use ws_ca::ca::{create_root, CaLifetime, CaSpec, KeyAlg};
 use ws_ca::keystore::KeyStore;
 use ws_core::db::connect;
 use ws_core::models::ca::CaModel;
@@ -142,7 +142,7 @@ fn root_spec() -> CaSpec {
     CaSpec {
         name: WORKER_CA_NAME.to_owned(),
         subject: "Wardstone Test Worker Root".to_owned(),
-        key_type: KeyType::Ed25519,
+        key_type: KeyAlg::Ed25519,
         lifetime: CaLifetime::Root,
     }
 }
@@ -268,7 +268,7 @@ async fn test_scheduler_regenerates_on_revocation() {
         subject: "CN=Wardstone Test Worker Root".to_string(),
         is_root: true,
         parent_id: None,
-        key_type: KeyType::Ed25519,
+        key_type: KeyAlg::Ed25519,
         not_before: chrono::Utc::now() - chrono::Duration::days(1),
         not_after: chrono::Utc::now() + chrono::Duration::days(365),
         cert_pem: root.cert_pem.clone(),
@@ -430,7 +430,7 @@ async fn test_regen_isolates_a_failing_ca() {
         subject: "CN=Wardstone Test Worker Root".to_string(),
         is_root: true,
         parent_id: None,
-        key_type: KeyType::Ed25519,
+        key_type: KeyAlg::Ed25519,
         not_before: chrono::Utc::now() - chrono::Duration::days(1),
         not_after: chrono::Utc::now() + chrono::Duration::days(365),
         cert_pem: root.cert_pem.clone(),
@@ -519,7 +519,7 @@ async fn insert_ca(
         subject: format!("CN={name}"),
         is_root: true,
         parent_id: None,
-        key_type: KeyType::Ed25519,
+        key_type: KeyAlg::Ed25519,
         not_before: chrono::Utc::now() - chrono::Duration::days(1),
         not_after: chrono::Utc::now() + chrono::Duration::days(365),
         cert_pem: root.cert_pem.clone(),
@@ -667,7 +667,7 @@ async fn test_regen_counts_only_cas_with_work() {
         &CaSpec {
             name: "rt-worker-ca-quiet".to_owned(),
             subject: "Wardstone Test Worker Quiet Root".to_owned(),
-            key_type: KeyType::Ed25519,
+            key_type: KeyAlg::Ed25519,
             lifetime: CaLifetime::Root,
         },
         &mut keystore,
@@ -722,6 +722,60 @@ async fn test_regen_counts_only_cas_with_work() {
         total_crls_after, total_crls,
         "the second run publishes nothing"
     );
+}
+
+/// A CA row whose `key_type` this build does not know (a later phase's
+/// algorithm after a rollback) must not stop every other CA's CRL/OCSP
+/// publication: the job skips that row and publishes for the rest.
+#[tokio::test]
+#[ignore = "requires a live Postgres; run with --include-ignored and DATABASE_URL set"]
+async fn test_regen_skips_a_ca_with_an_unknown_key_type_and_publishes_the_rest() {
+    let _db = lock_db().await;
+    let pool = connect(&database_url())
+        .await
+        .expect("connect should succeed and apply the embedded migrations");
+    let mut advisory = lock_advisory(&pool, ADVISORY_KEY).await;
+
+    sweep_worker_rows(&pool).await;
+
+    let mut keystore = temp_keystore("skips-an-unknown-key-type");
+    let root = create_root(&root_spec(), &mut keystore).expect("create the healthy root");
+    let other = create_root(
+        &CaSpec {
+            name: "rt-worker-ca-future".to_owned(),
+            subject: "Wardstone Test Worker Future Root".to_owned(),
+            key_type: KeyAlg::Ed25519,
+            lifetime: CaLifetime::Root,
+        },
+        &mut keystore,
+    )
+    .expect("create the second root");
+
+    let tenant = ws_core::repo::tenant_repo::TenantRepo::new()
+        .insert(&pool, WORKER_TENANT)
+        .await
+        .expect("insert the test tenant");
+    let healthy = insert_ca(&pool, tenant.id, &root, WORKER_CA_NAME).await;
+    let future = insert_ca(&pool, tenant.id, &other, "rt-worker-ca-future").await;
+    insert_revoked_cert(&pool, tenant.id, healthy.id, LEAF_SERIAL).await;
+    sqlx::query("UPDATE cas SET key_type = 'ml-dsa-65' WHERE id = $1")
+        .bind(future.id)
+        .execute(&pool)
+        .await
+        .expect("force an unregistered key type");
+
+    let result = regen_crl_and_ocsp(&pool, &keystore).await;
+    let healthy_crls = crl_count(&pool, healthy.id).await;
+
+    delete_worker_rows(&pool, tenant.id).await;
+    release_advisory(&mut advisory, ADVISORY_KEY).await;
+
+    assert_eq!(
+        result.expect("an unknown row is skipped, not a job failure"),
+        1,
+        "the healthy CA still publishes"
+    );
+    assert_eq!(healthy_crls, 1);
 }
 
 /// An expired published CRL is refreshed even when no new revocation
@@ -1062,7 +1116,7 @@ async fn insert_unprovisioned_ca(
         subject: format!("CN={name}"),
         is_root: true,
         parent_id: None,
-        key_type: KeyType::Ed25519,
+        key_type: KeyAlg::Ed25519,
         not_before: chrono::Utc::now() - chrono::Duration::days(1),
         not_after: chrono::Utc::now() + chrono::Duration::days(365),
         cert_pem: cert_pem.to_string(),
@@ -1296,7 +1350,7 @@ async fn a_crl_batch_unwraps_the_ca_key_once() {
         subject: "CN=Wardstone Test Worker Root".to_string(),
         is_root: true,
         parent_id: None,
-        key_type: KeyType::Ed25519,
+        key_type: KeyAlg::Ed25519,
         not_before: chrono::Utc::now() - chrono::Duration::days(1),
         not_after: chrono::Utc::now() + chrono::Duration::days(365),
         cert_pem: root.cert_pem.clone(),

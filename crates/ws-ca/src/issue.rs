@@ -73,7 +73,9 @@ use crate::ca::{
     ensure_issuer_is_ca, ensure_parent_key_matches_cert, issuer_not_after, ZeroizingKey,
 };
 use crate::error::CaError;
-use crate::leafkey::LeafKeyType;
+use crate::leafkey::csr_constraint;
+use ws_core::algorithms::KeyAlg;
+use ws_core::policy::{evaluate, rsa_bits_verdict, Algorithm, Purpose, Verdict};
 
 /// [`ws_core::models::rbac::KeyUsagePurpose`], re-exported: Wardstone's
 /// ONE key-usage vocabulary. `ws-core` owns the enum (Task 2);
@@ -175,7 +177,7 @@ impl ExtKeyUsagePurpose {
 pub struct CsrInfo {
     /// Human-readable public-key algorithm name (`Ed25519`, `ECDSA
     /// P-256`, `ECDSA P-384`, `RSA`, ...) as pinned by
-    /// [`supported_key_alg`]; unknown algorithms get their OID string.
+    /// [`spki_name_is_registered`]; unknown algorithms get their OID string.
     pub public_key_alg: String,
     /// The request's subject common name, when one is present.
     pub subject_cn: Option<String>,
@@ -211,7 +213,7 @@ pub struct LeafSpec {
     /// `rsa2048` profile rejects a 3072-bit CSR). Plan 2's setup page
     /// generates the leaf key from this same pin via
     /// [`crate::leafkey::generate_leaf_key`].
-    pub key_type: LeafKeyType,
+    pub key_type: KeyAlg,
     /// The certificate's validity SPAN. `ws-ca` computes `not_before`
     /// (midnight UTC one day before today — the clock-skew margin)
     /// internally and sets `not_after = not_before + lifetime`, so a
@@ -242,10 +244,30 @@ pub struct IssuedLeaf {
     pub not_before: chrono::DateTime<chrono::Utc>,
     /// Not-after instant (whole seconds, UTC).
     pub not_after: chrono::DateTime<chrono::Utc>,
+    /// Non-fatal findings about the request (empty for a clean CSR).
+    pub warnings: Vec<IssuanceWarning>,
+}
+
+/// A non-fatal finding recorded with an issuance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssuanceWarning {
+    /// The CSR's self-signature uses a deprecated algorithm (SHA-1). It is
+    /// only a proof of possession; the certificate itself is signed with the
+    /// CA's strong algorithm.
+    WeakCsrSignature,
+}
+
+impl IssuanceWarning {
+    /// The stable wire/audit name.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            IssuanceWarning::WeakCsrSignature => "weak_csr_signature",
+        }
+    }
 }
 
 /// Human-readable subject-public-key-algorithm name for a parsed SPKI, as
-/// consumed by [`supported_key_alg`].
+/// consumed by [`spki_name_is_registered`].
 ///
 /// Covers the Wardstone names exactly (`Ed25519`, `ECDSA P-256`, `ECDSA
 /// P-384`, `RSA`); other EC curves report their parameter OID, other
@@ -294,8 +316,8 @@ fn alg_name(spki: &SubjectPublicKeyInfo<'_>) -> String {
 ///
 /// Name-level only: the RSA family's 2048-bit floor is a key-size check
 /// performed in [`sign_leaf_with`] on the parsed SPKI modulus, not here.
-pub fn supported_key_alg(alg: &str) -> bool {
-    matches!(alg, "Ed25519" | "ECDSA P-256" | "ECDSA P-384" | "RSA")
+pub fn spki_name_is_registered(alg: &str) -> bool {
+    KeyAlg::ALL.iter().any(|k| k.entry().spki_name == alg)
 }
 
 /// Decode a PEM-encoded PKCS#10 CSR into its DER bytes.
@@ -538,7 +560,7 @@ pub fn sign_leaf_with(
     // the wrong size, is a typed rejection: issuing a certificate whose
     // key contradicts its recorded profile is a policy violation
     // invisible to the auditor.
-    let (pinned_alg, pinned_rsa_bits) = spec.key_type.csr_constraint();
+    let (pinned_alg, pinned_rsa_bits) = csr_constraint(spec.key_type);
     if alg != pinned_alg {
         return Err(CaError::UnsupportedKeyType(format!(
             "CSR key algorithm {alg} does not match the profile-pinned leaf key type {} \
@@ -559,6 +581,22 @@ pub fn sign_leaf_with(
 
     // Pinned hard requirement: the requester's self-signature must verify
     // (proof of possession) before this CA signs for the key.
+    // The signature algorithm is judged BEFORE verification so a broken one
+    // (MD5, ECDSA-SHA1) is the typed policy refusal rather than a generic
+    // verify failure; SHA-1 RSA is the owner's documented carve-out and is
+    // accepted with a warning.
+    let mut warnings = Vec::new();
+    let csr_sig_oid = csr.signature_algorithm.algorithm.to_id_string();
+    match evaluate(Algorithm::Signature(&csr_sig_oid), Purpose::CsrSignature) {
+        Verdict::Refused(refusal) => {
+            return Err(CaError::PolicyRefused {
+                code: refusal.code,
+                reason: refusal.reason,
+            })
+        }
+        Verdict::AllowedWithStatus(_) => warnings.push(IssuanceWarning::WeakCsrSignature),
+        Verdict::Allowed => {}
+    }
     csr.verify_signature()
         .map_err(|e| CaError::X509(format!("CSR signature verification failed: {e}")))?;
 
@@ -668,13 +706,13 @@ pub fn sign_leaf_with(
         serial: spec.serial,
         not_before: chrono_datetime(not_before)?,
         not_after: chrono_datetime(not_after)?,
+        warnings,
     })
 }
 
-/// Enforce the supported-algorithm gate: name level via
-/// [`supported_key_alg`], plus RSA's >= 2048-bit floor read from the
-/// parsed SPKI modulus. Everything else is a typed
-/// [`CaError::UnsupportedKeyType`] naming the offending algorithm.
+/// Judge the CSR's public key against the policy engine: an unregistered
+/// algorithm and an RSA modulus below the floor are the typed
+/// [`CaError::PolicyRefused`].
 ///
 /// Returns the parsed RSA modulus size in bits when the key is RSA
 /// (`None` otherwise), for the caller's profile key-type pin check.
@@ -682,13 +720,21 @@ fn gate_supported_key(
     alg: &str,
     spki: &SubjectPublicKeyInfo<'_>,
 ) -> Result<Option<usize>, CaError> {
-    if !supported_key_alg(alg) {
-        return Err(CaError::UnsupportedKeyType(format!(
-            "CSR key algorithm {alg} is not supported \
-             (supported: Ed25519, ECDSA P-256, ECDSA P-384, RSA >= 2048 bits)"
-        )));
-    }
+    let refuse = |verdict: Verdict| match verdict {
+        Verdict::Refused(refusal) => Err(CaError::PolicyRefused {
+            code: refusal.code,
+            reason: refusal.reason,
+        }),
+        Verdict::Allowed | Verdict::AllowedWithStatus(_) => Ok(()),
+    };
     if alg != "RSA" {
+        // The registry id for this SPKI name; a name no registry entry
+        // carries is judged as itself and refused as unregistered.
+        let id = KeyAlg::ALL
+            .iter()
+            .find(|k| k.entry().spki_name == alg)
+            .map_or(alg, |k| k.as_str());
+        refuse(evaluate(Algorithm::Key(id), Purpose::CsrKey))?;
         return Ok(None);
     }
     // x509-parser's RSAPublicKey::key_size() strips only a leading
@@ -705,11 +751,7 @@ fn gate_supported_key(
         // A SPKI the RSA parser cannot crack cannot be signed for.
         _ => 0,
     };
-    if bits < 2048 {
-        return Err(CaError::UnsupportedKeyType(format!(
-            "CSR RSA key is {bits} bits; the minimum supported RSA key size is 2048 bits"
-        )));
-    }
+    refuse(rsa_bits_verdict(bits))?;
     Ok(Some(bits))
 }
 

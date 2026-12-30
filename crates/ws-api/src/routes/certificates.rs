@@ -49,8 +49,9 @@ use uuid::Uuid;
 
 use ws_ca::issue::{sign_leaf_with, ExtKeyUsagePurpose, IssuedLeaf, LeafSpec, SanEntry};
 use ws_ca::keystore::KeyStore;
-use ws_ca::leafkey::{generate_leaf_key, LeafKeyType};
+use ws_ca::leafkey::generate_leaf_key;
 use ws_ca::serial::allocate_serial;
+use ws_core::algorithms::KeyAlg;
 use ws_core::error::CoreError;
 use ws_core::models::ca::CaModel;
 use ws_core::models::certificate::{
@@ -130,6 +131,10 @@ pub struct IssuedCertificateResponse {
     /// CSR path: the client generated that key and keeps it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub private_key_pem: Option<String>,
+    /// Non-fatal findings about the request (e.g. `weak_csr_signature`);
+    /// absent when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// `POST /api/v1/certificates` — the dual-path issuance handler. The
@@ -240,22 +245,48 @@ async fn issue_attempt(
 
     validate_names(&revision, actor, body)?;
 
-    // The CA issues from the tenant's root (setup creates exactly one);
-    // a tenant with no CA at all is a 404 — there is nothing to issue
-    // from yet.
-    let ca = choose_ca(&state.pool, actor.tenant_id).await?;
+    // The CA is the revision's own issuing CA (its lane).
+    let ca = {
+        let mut conn = state.pool.acquire().await?;
+        ca_for_revision(&mut conn, &revision).await?
+    };
 
     // The transaction: the shared issuance core below, committed once
     // (the write-side contract). The keystore opens through the state's
     // custody — legacy file mode on a plaintext volume, the unlocked
     // RAM custody on a sealed instance.
     let keystore = state.keystore()?;
+    // The keygen guard runs BEFORE the transaction opens: a refused
+    // request must never hold a pooled connection or queue on the
+    // profile's row lock, or a burst of generating requests on one
+    // profile would drain the pool and stall every other route. Only the
+    // server-side generation path (no CSR) is gated; the permit rides
+    // into the blocking closure and drops with it once the key is minted.
+    let permit = if body.csr_pem.is_none() {
+        state.keygen_permit(leaf_key_type(revision.key_type.as_str())?)?
+    } else {
+        None
+    };
     let mut tx = state.pool.begin().await?;
-    let Some(response) = issue_in_tx(
-        &mut tx, keystore, &profile, &ca, &revision, body, actor, cert_id, audit_id,
+    let issued = issue_in_tx(
+        &mut tx, keystore, permit, &profile, &ca, &revision, body, actor, cert_id, audit_id,
     )
-    .await?
-    else {
+    .await;
+    let issued = match issued {
+        Ok(issued) => issued,
+        Err(err) => {
+            // A policy refusal is audited — on its own transaction, because
+            // the issuance transaction rolls back with the error.
+            if let ApiError::BadRequest { code, message } = &err {
+                if POLICY_REFUSAL_CODES.contains(code) {
+                    drop(tx);
+                    record_refusal(state, actor, body, cert_id, code, message).await;
+                }
+            }
+            return Err(err);
+        }
+    };
+    let Some(response) = issued else {
         // The revision moved: the transaction rolls back (dropped below),
         // releasing nothing — the serial was never allocated.
         return Ok(None);
@@ -263,6 +294,57 @@ async fn issue_attempt(
     tx.commit().await?;
 
     Ok(Some(response))
+}
+
+/// The refusal codes the algorithm policy engine can produce; an issuance
+/// that fails with one of these writes a `cert_refused` audit row.
+const POLICY_REFUSAL_CODES: [&str; 5] = [
+    "unregistered_algorithm",
+    "not_a_leaf_key",
+    "not_a_ca_key",
+    "broken_signature_algorithm",
+    "rsa_below_floor",
+];
+
+/// Best-effort `cert_refused` audit row on its own transaction (the
+/// refused issuance's transaction has rolled back). A failure to write is
+/// logged, never allowed to mask the refusal the caller is about to see.
+async fn record_refusal(
+    state: &AppState,
+    actor: &Actor,
+    body: &IssueCertificateBody,
+    cert_id: Uuid,
+    code: &str,
+    reason: &str,
+) {
+    let details = serde_json::json!({
+        "profile_id": body.profile_id.to_string(),
+        "code": code,
+        "reason": reason,
+    });
+    let result = async {
+        let mut tx = state.pool.begin().await?;
+        AuditRepo::new()
+            .record(
+                &mut *tx,
+                &audit_entry_with_id(
+                    Uuid::new_v4(),
+                    actor,
+                    "cert_refused",
+                    "certificate",
+                    &cert_id.to_string(),
+                    details,
+                ),
+            )
+            .await
+            .map_err(ApiError::from)?;
+        tx.commit().await?;
+        Ok::<(), ApiError>(())
+    }
+    .await;
+    if result.is_err() {
+        tracing::warn!("could not record the cert_refused audit row");
+    }
 }
 
 /// The issuance core shared by BOTH paths — the direct `POST
@@ -312,6 +394,7 @@ async fn issue_attempt(
 async fn issue_in_tx(
     exec: &mut sqlx::PgConnection,
     keystore: KeyStore,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
     profile: &ProfileModel,
     ca: &CaModel,
     revision: &ProfileRevisionModel,
@@ -320,6 +403,18 @@ async fn issue_in_tx(
     cert_id: Uuid,
     audit_id: Uuid,
 ) -> Result<Option<IssuedCertificateResponse>, ApiError> {
+    // A retired lane issues nothing new (existing certificates still
+    // revoke and appear in the CRL — those paths never read this flag).
+    if !profile.active {
+        return Err(ApiError::BadRequest {
+            code: "profile_inactive",
+            message: format!(
+                "profile {:?} is inactive and issues no new certificates",
+                profile.name
+            ),
+        });
+    }
+
     // The issuance path pre-checks the CA's remaining life and refuses —
     // it never silently issues a shortened certificate. The engine
     // refuses too (Task 7), but the API's refusal is the one the operator
@@ -383,6 +478,7 @@ async fn issue_in_tx(
     // keystore custody moves into the task; the transaction stays open
     // meanwhile (a slow signing merely extends the transaction).
     let signed = spawn_signing(
+        permit,
         keystore,
         ca,
         revision,
@@ -393,6 +489,12 @@ async fn issue_in_tx(
     )
     .await?;
 
+    let warnings: Vec<String> = signed
+        .issued
+        .warnings
+        .iter()
+        .map(|w| w.as_str().to_owned())
+        .collect();
     let cert = certificate_model(
         cert_id,
         ca,
@@ -424,7 +526,7 @@ async fn issue_in_tx(
     } else {
         "cert_issued"
     };
-    let details = if generating {
+    let mut details = if generating {
         serde_json::json!({
             "profile_id": body.profile_id.to_string(),
             "key_type": revision.key_type,
@@ -444,6 +546,9 @@ async fn issue_in_tx(
         }
         details
     };
+    if !warnings.is_empty() {
+        details["warnings"] = serde_json::json!(warnings);
+    }
     AuditRepo::new()
         .record(
             &mut *exec,
@@ -468,6 +573,7 @@ async fn issue_in_tx(
         not_before: signed.issued.not_before,
         not_after: signed.issued.not_after,
         private_key_pem: signed.private_key_pem,
+        warnings,
     }))
 }
 
@@ -482,7 +588,9 @@ struct SignOutcome {
 }
 
 /// Spawn the blocking signing leg and map its typed failure to `ApiError`.
+#[allow(clippy::too_many_arguments)]
 async fn spawn_signing(
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
     keystore: KeyStore,
     ca: &CaModel,
     revision: &ProfileRevisionModel,
@@ -496,6 +604,7 @@ async fn spawn_signing(
     let subject_cn = subject_cn.to_string();
     let sans = sans.to_vec();
     tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let (csr_pem, private_key_pem) = match csr_pem {
             Some(csr_pem) => (csr_pem, None),
             None => {
@@ -531,8 +640,8 @@ async fn spawn_signing(
 
 /// The profile's pinned leaf key type; an unknown stored value is data-
 /// level damage (the profile revision's `key_type` column) — 500.
-fn leaf_key_type(stored: &str) -> Result<LeafKeyType, ApiError> {
-    LeafKeyType::from_str(stored).ok_or_else(|| {
+fn leaf_key_type(stored: &str) -> Result<KeyAlg, ApiError> {
+    KeyAlg::from_id(stored).ok_or_else(|| {
         ApiError::Internal(format!("profile pins an unusable leaf key type {stored:?}"))
     })
 }
@@ -721,15 +830,24 @@ fn validate_names(
     Ok(())
 }
 
-/// The tenant's issuing CA: its first root certificate authority (setup
-/// creates exactly one), else its first CA. `None` is a 404 — nothing to
-/// issue from yet.
-async fn choose_ca(pool: &sqlx::PgPool, tenant_id: Uuid) -> Result<CaModel, ApiError> {
-    let cas = CaRepo::new().list_by_tenant(pool, tenant_id).await?;
-    let chosen = cas.iter().find(|ca| ca.is_root).or_else(|| cas.first());
-    chosen.cloned().ok_or_else(|| {
-        ApiError::NotFound("no certificate authority is available to issue from".to_string())
-    })
+/// The CA a profile revision issues from: its own `issuing_ca_id` (the
+/// lane), read through the caller's connection. A revision with no
+/// issuing CA (only the display-only legacy rows) or whose CA row is
+/// gone or belongs to another tenant is a typed refusal — never a silent
+/// fall back to some other CA, which would sign under the wrong lane.
+async fn ca_for_revision(
+    conn: &mut sqlx::PgConnection,
+    revision: &ProfileRevisionModel,
+) -> Result<CaModel, ApiError> {
+    let ca_id = revision.issuing_ca_id.ok_or_else(|| ApiError::BadRequest {
+        code: "profile_has_no_issuing_ca",
+        message: "the profile revision names no issuing CA and cannot issue".to_string(),
+    })?;
+    CaRepo::new()
+        .get(&mut *conn, ca_id)
+        .await?
+        .filter(|ca| ca.tenant_id == revision.tenant_id)
+        .ok_or_else(|| ApiError::NotFound("the profile's issuing CA was not found".to_string()))
 }
 
 /// `POST /api/v1/certificates/pull` — the token-gated one-shot pull.
@@ -839,7 +957,7 @@ pub async fn pull_certificate(
 
         validate_names(&revision, &actor, &issued)?;
 
-        let ca = choose_ca(&state.pool, actor.tenant_id).await?;
+        let ca = ca_for_revision(&mut tx, &revision).await?;
 
         // The shared issuance core on the claim-and-certificate
         // transaction: the CAS collapsing to zero rows — or any later
@@ -847,8 +965,15 @@ pub async fn pull_certificate(
         // it stays claimable. The keystore opens through the state's
         // custody before the transaction begins.
         let keystore = state.keystore()?;
+        // The keygen guard before the profile's row lock, as in
+        // `issue_attempt`: a busy refusal is immediate, never a queue.
+        let permit = if issued.csr_pem.is_none() {
+            state.keygen_permit(leaf_key_type(revision.key_type.as_str())?)?
+        } else {
+            None
+        };
         let Some(response) = issue_in_tx(
-            &mut tx, keystore, &profile, &ca, &revision, &issued, &actor, cert_id, audit_id,
+            &mut tx, keystore, permit, &profile, &ca, &revision, &issued, &actor, cert_id, audit_id,
         )
         .await?
         else {

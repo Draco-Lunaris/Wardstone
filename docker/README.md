@@ -282,6 +282,11 @@ client's server URL) takes:
 
     https://<host>/acme/<tenant>/directory
 
+Each active profile also has its own lane directory,
+`https://<host>/acme/<tenant>/<profile>/directory` (listed on the UI's ACME
+page); `/acme/*` is path-proxied by the front door, so no extra
+configuration is needed for lanes.
+
 `<tenant>` is the install's PRIMARY tenant name (the first one created at
 setup; a mismatched segment answers one `unknown ACME tenant` 404 problem
 document, never a cross-tenant read). Every URL the directory contains is
